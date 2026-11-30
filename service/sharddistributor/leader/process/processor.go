@@ -733,7 +733,7 @@ func (p *namespaceProcessor) logRebalanceError(failureMessage, conflictMessage s
 func assignShardsToEmptyExecutors(currentAssignments map[string][]string) {
 	emptyExecutors := make([]string, 0)
 	executorsWithShards := make([]string, 0)
-	minShardsCurrentlyAssigned := 0
+	totalShards := 0
 
 	// Ensure the iteration is deterministic.
 	executors := make([]string, 0, len(currentAssignments))
@@ -747,9 +747,7 @@ func assignShardsToEmptyExecutors(currentAssignments map[string][]string) {
 			emptyExecutors = append(emptyExecutors, executorID)
 		} else {
 			executorsWithShards = append(executorsWithShards, executorID)
-			if minShardsCurrentlyAssigned == 0 || len(currentAssignments[executorID]) < minShardsCurrentlyAssigned {
-				minShardsCurrentlyAssigned = len(currentAssignments[executorID])
-			}
+			totalShards += len(currentAssignments[executorID])
 		}
 	}
 
@@ -758,23 +756,24 @@ func assignShardsToEmptyExecutors(currentAssignments map[string][]string) {
 		return
 	}
 
-	// We calculate the number of shards to assign each of the empty executors. The idea is to assume all current executors have
-	// the same number of shards `minShardsCurrentlyAssigned`. We use the minimum so when steeling we don't have to worry about
-	// steeling more shards that the executors have.
-	// We then calculate the total number of assumed shards `minShardsCurrentlyAssigned * len(executorsWithShards)` and divide it by the
-	// number of current executors. This gives us the number of shards per executor, thus the number of shards to assign to each of the
-	// empty executors.
-	numShardsToAssignEmptyExecutors := minShardsCurrentlyAssigned * len(executorsWithShards) / len(currentAssignments)
+	// Each empty executor gets the average number of shards per executor, so one executor with few shards
+	// cannot bring the share of the empty executors down to zero. Each shard is taken from the executor that
+	// currently has the most. While shards are taken, that executor holds more than the average, so it is
+	// never emptied.
+	numShardsToAssignEmptyExecutors := totalShards / len(currentAssignments)
 
-	stealRound := 0
 	for i := 0; i < numShardsToAssignEmptyExecutors; i++ {
 		for _, emptyExecutor := range emptyExecutors {
-			executorToSteelFrom := executorsWithShards[stealRound%len(executorsWithShards)]
-			stealRound++
+			executorToStealFrom := executorsWithShards[0]
+			for _, executorID := range executorsWithShards[1:] {
+				if len(currentAssignments[executorID]) > len(currentAssignments[executorToStealFrom]) {
+					executorToStealFrom = executorID
+				}
+			}
 
-			stolenShard := currentAssignments[executorToSteelFrom][0]
+			stolenShard := currentAssignments[executorToStealFrom][0]
 
-			currentAssignments[executorToSteelFrom] = currentAssignments[executorToSteelFrom][1:]
+			currentAssignments[executorToStealFrom] = currentAssignments[executorToStealFrom][1:]
 			currentAssignments[emptyExecutor] = append(currentAssignments[emptyExecutor], stolenShard)
 		}
 	}
