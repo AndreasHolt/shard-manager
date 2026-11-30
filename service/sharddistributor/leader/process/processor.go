@@ -764,12 +764,7 @@ func assignShardsToEmptyExecutors(currentAssignments map[string][]string) {
 
 	for i := 0; i < numShardsToAssignEmptyExecutors; i++ {
 		for _, emptyExecutor := range emptyExecutors {
-			executorToStealFrom := executorsWithShards[0]
-			for _, executorID := range executorsWithShards[1:] {
-				if len(currentAssignments[executorID]) > len(currentAssignments[executorToStealFrom]) {
-					executorToStealFrom = executorID
-				}
-			}
+			executorToStealFrom := executorWithMostShards(currentAssignments, executorsWithShards)
 
 			stolenShard := currentAssignments[executorToStealFrom][0]
 
@@ -777,6 +772,16 @@ func assignShardsToEmptyExecutors(currentAssignments map[string][]string) {
 			currentAssignments[emptyExecutor] = append(currentAssignments[emptyExecutor], stolenShard)
 		}
 	}
+}
+
+func executorWithMostShards(assignments map[string][]string, executorIDs []string) string {
+	executorWithMost := executorIDs[0]
+	for _, executorID := range executorIDs[1:] {
+		if len(assignments[executorID]) > len(assignments[executorWithMost]) {
+			executorWithMost = executorID
+		}
+	}
+	return executorWithMost
 }
 
 func makeShards(num int64) []string {
