@@ -944,9 +944,9 @@ func TestAssignShardsToEmptyExecutors(t *testing.T) {
 				"exec-3": {},
 			},
 			expectedAssignments: map[string][]string{
-				"exec-1": {"shard-2", "shard-3", "shard-4", "shard-5", "shard-6"},
-				"exec-2": {"shard-8", "shard-9", "shard-10"},
-				"exec-3": {"shard-1", "shard-7"},
+				"exec-1": {"shard-4", "shard-5", "shard-6"},
+				"exec-2": {"shard-7", "shard-8", "shard-9", "shard-10"},
+				"exec-3": {"shard-1", "shard-2", "shard-3"},
 			},
 		},
 		{
@@ -964,11 +964,24 @@ func TestAssignShardsToEmptyExecutors(t *testing.T) {
 				"exec-5": {},
 			},
 			expectedAssignments: map[string][]string{
-				"exec-1": {"shard-4", "shard-5", "shard-6", "shard-7", "shard-8", "shard-9", "shard-10"},
-				"exec-2": {"shard-14", "shard-15", "shard-16", "shard-17"},
-				"exec-3": {"shard-20", "shard-21", "shard-22", "shard-23", "shard-24"},
-				"exec-4": {"shard-1", "shard-18", "shard-12", "shard-3"},
-				"exec-5": {"shard-11", "shard-2", "shard-19", "shard-13"},
+				"exec-1": {"shard-6", "shard-7", "shard-8", "shard-9", "shard-10"},
+				"exec-2": {"shard-13", "shard-14", "shard-15", "shard-16", "shard-17"},
+				"exec-3": {"shard-19", "shard-20", "shard-21", "shard-22", "shard-23", "shard-24"},
+				"exec-4": {"shard-1", "shard-3", "shard-11", "shard-5"},
+				"exec-5": {"shard-2", "shard-4", "shard-18", "shard-12"},
+			},
+		},
+		{
+			name: "executor with a single shard",
+			inputAssignments: map[string][]string{
+				"exec-1": {"shard-1"},
+				"exec-2": {"shard-2", "shard-3", "shard-4", "shard-5", "shard-6", "shard-7", "shard-8", "shard-9", "shard-10", "shard-11"},
+				"exec-3": {},
+			},
+			expectedAssignments: map[string][]string{
+				"exec-1": {"shard-1"},
+				"exec-2": {"shard-5", "shard-6", "shard-7", "shard-8", "shard-9", "shard-10", "shard-11"},
+				"exec-3": {"shard-2", "shard-3", "shard-4"},
 			},
 		},
 	}
