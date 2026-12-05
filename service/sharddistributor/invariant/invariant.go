@@ -34,8 +34,9 @@ const (
 	RuleWellFormedEvents Rule = "well-formed-events"
 )
 
-// Revision is the committed shard assignment of one namespace at one store revision.
+// Revision is the committed shard assignment of one namespace at one version of the store.
 type Revision struct {
+	// Revision identifies the store version. It is opaque, except that it increases with every commit.
 	Revision int64
 	// Assignments maps an executor ID to the IDs of the shards assigned to it.
 	Assignments map[string][]string
@@ -92,7 +93,7 @@ type Violation struct {
 	Rule        Rule
 	ShardID     string
 	ExecutorIDs []string
-	// Revision is the store revision of a RuleSingleOwnerInStore violation.
+	// Revision is the store version of a RuleSingleOwnerInStore violation.
 	Revision int64
 	// Time is when the violation started, for violations found in the events.
 	Time    time.Time
