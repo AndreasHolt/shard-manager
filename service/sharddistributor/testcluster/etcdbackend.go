@@ -8,21 +8,40 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/cadence-workflow/shard-manager/service/sharddistributor/invariant"
+	"github.com/cadence-workflow/shard-manager/service/sharddistributor/store/etcd"
 	"github.com/cadence-workflow/shard-manager/service/sharddistributor/store/etcd/etcdclient"
 	"github.com/cadence-workflow/shard-manager/service/sharddistributor/store/etcd/etcdkeys"
 	"github.com/cadence-workflow/shard-manager/service/sharddistributor/store/etcd/executorstore/common"
+	"github.com/cadence-workflow/shard-manager/service/sharddistributor/store/etcd/testhelper"
 )
 
-// assignmentWatch records the namespace's shard assignment at every committed etcd revision that changes it.
+// etcdLeadershipTerm is etcd's minimum lease TTL, which is the shortest leadership term the etcd leader store accepts.
+const etcdLeadershipTerm = 2 * time.Second
+
+// newEtcdBackend returns a backend on a clean etcd prefix, whose revision source is already recording namespace.
+func newEtcdBackend(t *testing.T, namespace string) storeBackend {
+	t.Helper()
+
+	storeCluster := testhelper.SetupStoreTestCluster(t)
+	return storeBackend{
+		config:         storeCluster.SDConfig,
+		module:         etcd.Module,
+		revisions:      startEtcdRevisionSource(t, storeCluster.Client, storeCluster.EtcdPrefix, namespace),
+		leadershipTerm: etcdLeadershipTerm,
+	}
+}
+
+// etcdRevisionSource records the namespace's shard assignment at every committed etcd revision that changes it.
 // It reads etcd directly and decodes with the store's own parser, so it sees what was committed,
 // independently of the code that wrote it.
-type assignmentWatch struct {
+type etcdRevisionSource struct {
 	client     etcdclient.Client
 	etcdPrefix string
 	namespace  string
@@ -38,8 +57,8 @@ type assignmentWatch struct {
 	err      error
 }
 
-// startAssignmentWatch starts watching from the current revision. It is stopped when the test ends.
-func startAssignmentWatch(t *testing.T, client etcdclient.Client, etcdPrefix, namespace string) *assignmentWatch {
+// startEtcdRevisionSource starts watching from the current revision. It is stopped when the test ends.
+func startEtcdRevisionSource(t *testing.T, client etcdclient.Client, etcdPrefix, namespace string) *etcdRevisionSource {
 	t.Helper()
 
 	keyPrefix := etcdkeys.BuildExecutorsPrefix(etcdPrefix, namespace)
@@ -52,7 +71,7 @@ func startAssignmentWatch(t *testing.T, client etcdclient.Client, etcdPrefix, na
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	w := &assignmentWatch{
+	w := &etcdRevisionSource{
 		client:     client,
 		etcdPrefix: etcdPrefix,
 		namespace:  namespace,
@@ -68,7 +87,7 @@ func startAssignmentWatch(t *testing.T, client etcdclient.Client, etcdPrefix, na
 	return w
 }
 
-func (w *assignmentWatch) run(ctx context.Context, watchChan clientv3.WatchChan, kvs map[string]*mvccpb.KeyValue) {
+func (w *etcdRevisionSource) run(ctx context.Context, watchChan clientv3.WatchChan, kvs map[string]*mvccpb.KeyValue) {
 	defer close(w.done)
 
 	for resp := range watchChan {
@@ -111,12 +130,12 @@ func (w *assignmentWatch) run(ctx context.Context, watchChan clientv3.WatchChan,
 	}
 }
 
-func (w *assignmentWatch) isAssignmentKey(key string) bool {
+func (w *etcdRevisionSource) isAssignmentKey(key string) bool {
 	_, keyType, err := etcdkeys.ParseExecutorKey(w.etcdPrefix, w.namespace, key)
 	return err == nil && keyType == etcdkeys.ExecutorAssignedStateKey
 }
 
-func (w *assignmentWatch) recordRevision(revision int64, kvs map[string]*mvccpb.KeyValue) error {
+func (w *etcdRevisionSource) recordRevision(revision int64, kvs map[string]*mvccpb.KeyValue) error {
 	_, assignedStates, err := common.ParseExecutorAssignmentKVs(w.etcdPrefix, w.namespace, slices.Collect(maps.Values(kvs)))
 	if err != nil {
 		return fmt.Errorf("parse assignments at revision %d: %w", revision, err)
@@ -133,14 +152,20 @@ func (w *assignmentWatch) recordRevision(revision int64, kvs map[string]*mvccpb.
 	return nil
 }
 
-func (w *assignmentWatch) fail(err error) {
+func (w *etcdRevisionSource) fail(err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.err = errors.Join(w.err, err)
 }
 
-// catchUp waits until the watch has seen every revision committed so far.
-func (w *assignmentWatch) catchUp(t *testing.T) {
+// Revisions returns the recorded revisions.
+func (w *etcdRevisionSource) Revisions() []invariant.Revision {
+	_, revisions, _ := w.snapshot()
+	return revisions
+}
+
+// Sync waits until the watch has seen every revision committed so far, and returns any watch error.
+func (w *etcdRevisionSource) Sync(t *testing.T) error {
 	t.Helper()
 
 	resp, err := w.client.Get(context.Background(), w.keyPrefix, clientv3.WithPrefix(), clientv3.WithCountOnly())
@@ -158,16 +183,19 @@ func (w *assignmentWatch) catchUp(t *testing.T) {
 		}
 		return fmt.Errorf("assignment watch has seen revision %d, want %d", observed, target)
 	})
+
+	_, _, err = w.snapshot()
+	return err
 }
 
 // snapshot returns the highest observed revision, the recorded revisions and any watch error.
-func (w *assignmentWatch) snapshot() (int64, []invariant.Revision, error) {
+func (w *etcdRevisionSource) snapshot() (int64, []invariant.Revision, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.observed, slices.Clone(w.revisions), w.err
 }
 
-func (w *assignmentWatch) stop() {
+func (w *etcdRevisionSource) stop() {
 	w.cancel()
 	<-w.done
 }
