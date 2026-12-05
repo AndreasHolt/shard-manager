@@ -3,9 +3,11 @@ package testcluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -141,6 +143,29 @@ func (c *Cluster) checkInvariants(t *testing.T) {
 	for _, violation := range invariant.Check(c.History(), invariant.Config{HandoverWindow: c.handoverWindow}) {
 		t.Errorf("invariant violated: %s", violation)
 	}
+}
+
+// RequireShardsOnOwners waits until every shard runs on exactly its owner in the latest assignment the store
+// committed, and fails the test if that does not happen.
+func (c *Cluster) RequireShardsOnOwners(t *testing.T) {
+	t.Helper()
+
+	shardIDs := make([]string, c.ShardNum)
+	for i := range shardIDs {
+		shardIDs[i] = strconv.Itoa(i)
+	}
+	WaitFor(t, func() error {
+		c.revisions.Sync(t)
+		revisions := c.revisions.Revisions()
+		if len(revisions) == 0 {
+			return errors.New("the store has committed no assignment")
+		}
+		violations := invariant.CheckEventuallyRunning(revisions[len(revisions)-1], shardIDs, c.shardLog.snapshot())
+		if len(violations) > 0 {
+			return fmt.Errorf("%d shards are not on their owner, first: %s", len(violations), violations[0])
+		}
+		return nil
+	})
 }
 
 // WaitFor polls check until it returns nil, and fails the test with its last error if that takes too long.

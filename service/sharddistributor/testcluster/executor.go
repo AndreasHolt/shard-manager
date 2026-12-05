@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ const heartbeatInterval = 100 * time.Millisecond
 // Executor is a real executor client whose shards do no work, and whose shard starts and stops the cluster records.
 type Executor struct {
 	client executorclient.Executor[*recordingShardProcessor]
+	killed atomic.Bool
 }
 
 // StartExecutor starts an executor on the given host that is stopped when the test ends.
@@ -40,7 +42,7 @@ func (c *Cluster) StartExecutor(t *testing.T, hostname string) *Executor {
 		},
 		TimeSource: clock.NewRealTimeSource(),
 		Hostname:   executorclient.Hostname(hostname),
-		Enabled:    func() bool { return true },
+		Enabled:    func() bool { return !executor.killed.Load() },
 	}
 	client, err := executorclient.NewExecutorWithNamespace(params, c.Namespace)
 	require.NoError(t, err)
@@ -50,6 +52,16 @@ func (c *Cluster) StartExecutor(t *testing.T, hostname string) *Executor {
 	t.Cleanup(client.Stop)
 
 	return executor
+}
+
+// Kill stops the executor the way a crash does: its shards stop and it never sends the draining heartbeat,
+// so the server only notices it is gone when its heartbeats time out.
+func (e *Executor) Kill(t *testing.T) {
+	t.Helper()
+
+	// A disabled executor neither heartbeats nor sends the draining heartbeat when it stops.
+	e.killed.Store(true)
+	e.client.Stop()
 }
 
 // ID returns the ID the executor heartbeats with.
