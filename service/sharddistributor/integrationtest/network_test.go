@@ -14,7 +14,8 @@ var flakyNetwork = testcluster.FaultPolicy{
 	DropRequest:  0.3,
 	DropResponse: 0.3,
 	Delay:        0.3,
-	MaxDelay:     time.Second,
+	// A third of the heartbeat timeout, so a delayed call leaves time for others before the server gives up on the executor.
+	MaxDelay: heartbeatTimeout / 3,
 }
 
 func TestShortNetworkCutMovesNoShards(t *testing.T) {

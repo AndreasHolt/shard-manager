@@ -17,24 +17,46 @@ import (
 	"github.com/cadence-workflow/shard-manager/service/sharddistributor/testcluster"
 )
 
+// The inputs, read from the environment. They are the only values meant to change between runs.
 const (
 	// scheduleSeedsEnv lists the seeds to run, such as "17", "1-200" or "3,9,41". The test is skipped without it.
 	scheduleSeedsEnv = "SCHEDULE_SEEDS"
 	// scheduleDurationEnv is how much schedule time each seed runs for, such as "20s".
 	scheduleDurationEnv = "SCHEDULE_DURATION"
+)
 
+// The choices. Each is a judgement call rather than a consequence of the cluster's timing.
+const (
+	// defaultScheduleDuration is long enough for several failovers and kills to overlap.
 	defaultScheduleDuration = 20 * time.Second
-
+	// servers is how many shard distributor instances run, so there is always one to fail over to.
+	servers = 2
+	// startExecutors is how many executors run before the first action, so a kill never leaves none.
+	startExecutors = 2
+	// maxAliveExecutors keeps the cluster small enough that every executor owns a few shards.
 	maxAliveExecutors = 5
-	maxActionGap      = 2 * time.Second
-	minCut            = 300 * time.Millisecond
-	maxCut            = 1500 * time.Millisecond
-	minFlakyPeriod    = 500 * time.Millisecond
-	maxFlakyPeriod    = 4 * time.Second
-	// settleTime is a heartbeat timeout plus two process periods, so every move the end state needs is committed.
-	settleTime = 7 * time.Second
+	// minCut and minFlakyPeriod make every fault last several 100ms heartbeats, so none is a no-op.
+	minCut         = 300 * time.Millisecond
+	minFlakyPeriod = 500 * time.Millisecond
 	// reportedOverlaps is how many of the longest overlaps a failure report lists.
 	reportedOverlaps = 5
+)
+
+// The timing. Every duration the schedule uses follows from the cluster's heartbeat timeout and process period.
+const (
+	// heartbeatTimeout and processPeriod are the test cluster's: how long the server waits for a heartbeat
+	// before it treats an executor as gone, and how often the leader assigns shards.
+	heartbeatTimeout = 3 * time.Second
+	processPeriod    = 2 * time.Second
+
+	// maxActionGap lets some actions land in the same process period and others in the next.
+	maxActionGap = processPeriod
+	// maxCut keeps a cut-off well inside the heartbeat timeout, so it never makes the server drop the executor.
+	maxCut = heartbeatTimeout / 2
+	// maxFlakyPeriod spans two process periods, so a flaky executor can miss a whole assignment pass.
+	maxFlakyPeriod = 2 * processPeriod
+	// settleTime lets a killed executor time out and two process periods commit every move the end state needs.
+	settleTime = heartbeatTimeout + 2*processPeriod
 )
 
 // TestRandomSchedule runs a cluster through a random schedule of executor starts and kills, host drains,
@@ -121,10 +143,11 @@ func runSchedule(t *testing.T, seed int64, duration time.Duration) {
 		}
 	})
 
-	s.cluster = testcluster.New(t, testcluster.Options{ServerCount: 2, Seed: seed})
-	s.runningServers = 2
-	s.startExecutor()
-	s.startExecutor()
+	s.cluster = testcluster.New(t, testcluster.Options{ServerCount: servers, Seed: seed})
+	s.runningServers = servers
+	for range startExecutors {
+		s.startExecutor()
+	}
 
 	for s.now < duration {
 		s.act()
@@ -136,7 +159,7 @@ func runSchedule(t *testing.T, seed int64, duration time.Duration) {
 	s.cluster.RequireShardsOnOwners(t)
 }
 
-// act does one action that is valid in the current schedule state.
+// act does one action that is valid in the current schedule state. Every valid action is equally likely.
 func (s *schedule) act() {
 	actions := []func(){s.faultExecutor}
 	alive := len(s.executors)
@@ -152,7 +175,7 @@ func (s *schedule) act() {
 	if len(s.drainedHosts) > 0 {
 		actions = append(actions, s.undrainHost)
 	}
-	if s.runningServers == 2 {
+	if s.runningServers == servers {
 		actions = append(actions, s.stopLeader)
 	} else {
 		actions = append(actions, s.startServer)
