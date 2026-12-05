@@ -35,7 +35,7 @@ type server struct {
 	stopped bool
 }
 
-// startServer starts the server with the given index. It is stopped when the test ends, unless it was stopped before.
+// startServer starts the server with the given index. The cluster stops it.
 func startServer(t *testing.T, index int, shardDistribution config.ShardDistribution, backend storeBackend, leaders *leaderTracker) *server {
 	t.Helper()
 
@@ -62,13 +62,7 @@ func startServer(t *testing.T, index int, shardDistribution config.ShardDistribu
 	)
 	app.RequireStart()
 
-	s := &server{app: app, address: address}
-	t.Cleanup(func() {
-		if !s.stopped {
-			s.app.RequireStop()
-		}
-	})
-	return s
+	return &server{app: app, address: address}
 }
 
 func (s *server) stop() {
@@ -97,7 +91,37 @@ func (c *Cluster) StopLeader(t *testing.T) int {
 
 	stopped := c.WaitForLeader(t)
 	c.servers[stopped].stop()
+	err := c.peers.Update(apipeer.ListUpdates{Removals: []apipeer.Identifier{hostport.Identify(c.servers[stopped].address)}})
+	require.NoError(t, err)
 	return c.WaitForLeader(t)
+}
+
+// StartServer starts another shard distributor instance on the same store and returns its index.
+func (c *Cluster) StartServer(t *testing.T) int {
+	t.Helper()
+
+	s := c.addServer(t)
+	err := c.peers.Update(apipeer.ListUpdates{Additions: []apipeer.Identifier{hostport.Identify(s.address)}})
+	require.NoError(t, err)
+	return len(c.servers) - 1
+}
+
+// addServer starts a server and adds it to the cluster, but not to the clients' peers.
+func (c *Cluster) addServer(t *testing.T) *server {
+	t.Helper()
+
+	s := startServer(t, len(c.servers), c.serverConfig, c.backend, c.leaders)
+	c.servers = append(c.servers, s)
+	return s
+}
+
+// stopServers stops every server that is still running.
+func (c *Cluster) stopServers() {
+	for _, s := range c.servers {
+		if !s.stopped {
+			s.stop()
+		}
+	}
 }
 
 // newServerDispatcher returns a dispatcher that serves gRPC on a free local port and calls itself, and its address.
@@ -121,8 +145,9 @@ func newServerDispatcher(t *testing.T) (*yarpc.Dispatcher, string) {
 	}), address
 }
 
-// startClientDispatcher starts a dispatcher that spreads calls over the servers that are up. It is stopped when the test ends.
-func startClientDispatcher(t *testing.T, addresses []string) *yarpc.Dispatcher {
+// startClientDispatcher starts a dispatcher that spreads calls over the given servers, and returns it with its peer list,
+// which tracks the servers that are up. It is stopped when the test ends.
+func startClientDispatcher(t *testing.T, addresses []string) (*yarpc.Dispatcher, *roundrobin.List) {
 	t.Helper()
 
 	peerIDs := make([]apipeer.Identifier, len(addresses))
@@ -130,14 +155,15 @@ func startClientDispatcher(t *testing.T, addresses []string) *yarpc.Dispatcher {
 		peerIDs[i] = hostport.Identify(address)
 	}
 	transport := yarpcgrpc.NewTransport()
-	outbound := transport.NewOutbound(peer.Bind(roundrobin.New(transport), peer.BindPeers(peerIDs)))
+	peers := roundrobin.New(transport)
+	outbound := transport.NewOutbound(peer.Bind(peers, peer.BindPeers(peerIDs)))
 	dispatcher := yarpc.NewDispatcher(yarpc.Config{
 		Name:      serviceName + "-client",
 		Outbounds: yarpc.Outbounds{serviceName: {Unary: outbound, Stream: outbound}},
 	})
 	require.NoError(t, dispatcher.Start())
 	t.Cleanup(func() { require.NoError(t, dispatcher.Stop()) })
-	return dispatcher
+	return dispatcher, peers
 }
 
 func registerProcedures(

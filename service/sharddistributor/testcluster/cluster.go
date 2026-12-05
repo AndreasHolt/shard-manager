@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/yarpc/peer/roundrobin"
 
 	sharddistributorv1 "github.com/cadence-workflow/shard-manager/.gen/proto/sharddistributor/v1"
 	"github.com/cadence-workflow/shard-manager/client/sharddistributor"
@@ -62,7 +63,10 @@ type Cluster struct {
 	handoverWindow time.Duration
 	shardLog       *shardLog
 	revisions      revisionSource
+	serverConfig   config.ShardDistribution
+	backend        storeBackend
 	servers        []*server
+	peers          *roundrobin.List
 	leaders        *leaderTracker
 	seed           int64
 	executorCount  atomic.Int64
@@ -96,31 +100,33 @@ func New(t *testing.T, options Options) *Cluster {
 	shardDistribution.Process.HeartbeatTTL = heartbeatTTL
 	shardDistribution.Election.FailedElectionCooldown = failedElectionCooldown
 
-	leaders := newLeaderTracker()
-	servers := make([]*server, serverCount)
-	addresses := make([]string, serverCount)
-	for i := range servers {
-		servers[i] = startServer(t, i, shardDistribution, backend, leaders)
-		addresses[i] = servers[i].address
-	}
-
-	clientConfig := startClientDispatcher(t, addresses).ClientConfig(serviceName)
-	apiYARPCClient := sharddistributorv1.NewShardDistributorAPIYARPCClient(clientConfig)
-	apiClient := clientgrpc.NewShardDistributorClient(apiYARPCClient)
-	executorAPIYARPCClient := sharddistributorv1.NewShardDistributorExecutorAPIYARPCClient(clientConfig)
-
 	cluster := &Cluster{
 		Namespace:      namespace,
 		ShardNum:       shardNum,
-		API:            timeoutwrapper.NewShardDistributorClient(apiClient, timeoutwrapper.ShardDistributorDefaultTimeout),
-		ExecutorAPI:    clientgrpc.NewShardDistributorExecutorClient(executorAPIYARPCClient),
 		handoverWindow: handoverWindow,
 		shardLog:       &shardLog{},
 		revisions:      backend.revisions,
-		servers:        servers,
-		leaders:        leaders,
+		serverConfig:   shardDistribution,
+		backend:        backend,
+		leaders:        newLeaderTracker(),
 		seed:           seed,
 	}
+	// Registered before the clients and the executors start, so the servers stop after them.
+	t.Cleanup(cluster.stopServers)
+	addresses := make([]string, serverCount)
+	for i := range addresses {
+		addresses[i] = cluster.addServer(t).address
+	}
+
+	dispatcher, peers := startClientDispatcher(t, addresses)
+	clientConfig := dispatcher.ClientConfig(serviceName)
+	apiYARPCClient := sharddistributorv1.NewShardDistributorAPIYARPCClient(clientConfig)
+	apiClient := clientgrpc.NewShardDistributorClient(apiYARPCClient)
+	executorAPIYARPCClient := sharddistributorv1.NewShardDistributorExecutorAPIYARPCClient(clientConfig)
+	cluster.API = timeoutwrapper.NewShardDistributorClient(apiClient, timeoutwrapper.ShardDistributorDefaultTimeout)
+	cluster.ExecutorAPI = clientgrpc.NewShardDistributorExecutorClient(executorAPIYARPCClient)
+	cluster.peers = peers
+
 	// Cleanups run in reverse order, so this runs after every executor has stopped and before the servers stop.
 	t.Cleanup(func() { cluster.checkInvariants(t) })
 	return cluster
@@ -261,6 +267,15 @@ func (c *Cluster) WaitForAllShardsRunning(t *testing.T, executors ...*Executor) 
 		}
 		return nil
 	})
+}
+
+// UndrainHost undoes DrainHost.
+func (c *Cluster) UndrainHost(t *testing.T, hostname string) {
+	t.Helper()
+
+	request := &types.UndrainHostsRequest{Namespace: c.Namespace, Hostnames: []string{hostname}}
+	_, err := c.API.UndrainHosts(context.Background(), request)
+	require.NoError(t, err)
 }
 
 // DrainHost drains a host the way an operator does, so its executors stop being assigned shards.
