@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -324,8 +325,9 @@ func (p *namespaceProcessor) rebalanceShardsImpl(ctx context.Context, namespaceC
 	if err != nil {
 		return fmt.Errorf("get state: %w", err)
 	}
+	replicaCount := p.sdConfig.GetReplicaCount(p.namespaceCfg.Name)
 	p.emitActiveShardMetric(namespaceState.ShardAssignments, metricsLoopScope)
-	p.emitMaxOwnersPerShardMetric(namespaceState.ShardAssignments, metricsLoopScope)
+	p.emitMaxOwnersPerShardMetric(namespaceState.ShardAssignments, replicaCount, metricsLoopScope)
 	p.emitOldestExecutorHeartbeatLag(namespaceState, metricsLoopScope)
 	metricsLoopScope.UpdateGauge(metrics.ShardDistributorDrainedHosts, float64(len(namespaceState.DrainedHosts)))
 
@@ -356,7 +358,19 @@ func (p *namespaceProcessor) rebalanceShardsImpl(ctx context.Context, namespaceC
 		assignableExecutors[executorID] = struct{}{}
 	}
 
-	shardsToReassign, currentAssignments := findShardsToReassign(namespaceCfg.ShardNum, assignableExecutors, namespaceState)
+	effectiveReplicaCount := min(replicaCount, len(activeExecutors))
+	if effectiveReplicaCount < replicaCount {
+		p.logger.Warn("Fewer assignable executors than the replica count, shards are under-replicated",
+			tag.Dynamic("replica-count", replicaCount),
+			tag.Dynamic("assignable-executors", len(activeExecutors)))
+	}
+	underReplicatedShards := int64(0)
+	if effectiveReplicaCount < replicaCount {
+		underReplicatedShards = namespaceCfg.ShardNum - int64(len(namespaceState.DrainedShards))
+	}
+	metricsLoopScope.UpdateGauge(metrics.ShardDistributorUnderReplicatedShards, float64(underReplicatedShards))
+
+	shardsToReassign, currentAssignments := findShardsToReassign(namespaceCfg.ShardNum, effectiveReplicaCount, assignableExecutors, namespaceState)
 
 	executorsToUnassign := findExecutorsToUnassign(namespaceState, assignableExecutors, staleExecutors)
 	if len(executorsToUnassign) > 0 {
@@ -394,7 +408,7 @@ func (p *namespaceProcessor) rebalanceShardsImpl(ctx context.Context, namespaceC
 	p.emitExecutorMetric(namespaceState, metricsLoopScope)
 	loadbalancer.EmitAssignmentImbalanceMetrics(p.sdConfig, p.namespaceCfg.Name, metricsLoopScope, currentAssignments, namespaceState)
 
-	previousOwnersByShard := namespaceState.ShardOwners()
+	previousOwnersByShard := namespaceState.ShardReplicas()
 	assignmentTime := p.timeSource.Now().UTC()
 	newAssignments, changedAssignments := p.buildNewAssignmentsState(namespaceState, currentAssignments, executorsToUnassign, previousOwnersByShard, assignmentTime)
 
@@ -449,7 +463,7 @@ func (p *namespaceProcessor) emitExecutorMetric(namespaceState *store.NamespaceS
 	}
 }
 
-func (p *namespaceProcessor) emitMaxOwnersPerShardMetric(shardAssignments map[string]store.AssignedState, metricsLoopScope metrics.Scope) {
+func (p *namespaceProcessor) emitMaxOwnersPerShardMetric(shardAssignments map[string]store.AssignedState, replicaCount int, metricsLoopScope metrics.Scope) {
 	shardToExecutors := make(map[string][]string)
 	maxOwners := 0
 	errorShards := make([]string, 0)
@@ -461,8 +475,8 @@ func (p *namespaceProcessor) emitMaxOwnersPerShardMetric(shardAssignments map[st
 			if count > maxOwners {
 				maxOwners = count
 			}
-			// Each multi-owned shard crosses count 2 exactly once.
-			if count == 2 {
+			// Each over-replicated shard crosses replicaCount+1 exactly once.
+			if count == replicaCount+1 {
 				errorShards = append(errorShards, shardID)
 			}
 		}
@@ -514,11 +528,15 @@ func findDrainedAssignedShards(namespaceState *store.NamespaceState, executors [
 	return slices.Collect(maps.Keys(drainedAssigned))
 }
 
+// findShardsToReassign keeps up to replicaCount replicas of every shard on assignable executors,
+// and returns one entry per missing replica, so a shard missing two replicas is listed twice.
 func findShardsToReassign(
 	shardNum int64,
+	replicaCount int,
 	assignableExecutors map[string]struct{},
 	namespaceState *store.NamespaceState,
 ) ([]string, map[string][]string) {
+	replicaCount = max(replicaCount, 1)
 	allAvailableShards := make(map[string]struct{})
 	for _, shardID := range makeShards(shardNum) {
 		if namespaceState.IsShardDrained(shardID) {
@@ -527,30 +545,51 @@ func findShardsToReassign(
 		allAvailableShards[shardID] = struct{}{}
 	}
 
-	shardsToReassign := make([]string, 0)
 	currentAssignments := make(map[string][]string)
-
 	for executorID := range assignableExecutors {
 		currentAssignments[executorID] = []string{}
 	}
 
+	// Holders of each shard among the assignable executors.
+	holders := make(map[string][]string)
 	for executorID, state := range namespaceState.ShardAssignments {
-		_, isAssignable := assignableExecutors[executorID]
-
+		if _, isAssignable := assignableExecutors[executorID]; !isAssignable {
+			continue
+		}
 		for shardID := range state.AssignedShards {
 			if _, ok := allAvailableShards[shardID]; ok {
-				delete(allAvailableShards, shardID)
-				if isAssignable {
-					currentAssignments[executorID] = append(currentAssignments[executorID], shardID)
-				} else {
-					shardsToReassign = append(shardsToReassign, shardID)
-				}
+				holders[shardID] = append(holders[shardID], executorID)
 			}
 		}
 	}
 
-	for shardID := range allAvailableShards {
-		shardsToReassign = append(shardsToReassign, shardID)
+	// Extra replicas are dropped from the executors holding the most shards first.
+	loads := make(map[string]int, len(namespaceState.ShardAssignments))
+	for executorID, state := range namespaceState.ShardAssignments {
+		loads[executorID] = len(state.AssignedShards)
+	}
+
+	shardsToReassign := make([]string, 0)
+	for _, shardID := range slices.Sorted(maps.Keys(allAvailableShards)) {
+		executors := holders[shardID]
+		if len(executors) > replicaCount {
+			slices.SortFunc(executors, func(a, b string) int {
+				if c := loads[a] - loads[b]; c != 0 {
+					return c
+				}
+				return strings.Compare(a, b)
+			})
+			for _, dropped := range executors[replicaCount:] {
+				loads[dropped]--
+			}
+			executors = executors[:replicaCount]
+		}
+		for _, executorID := range executors {
+			currentAssignments[executorID] = append(currentAssignments[executorID], shardID)
+		}
+		for range replicaCount - len(executors) {
+			shardsToReassign = append(shardsToReassign, shardID)
+		}
 	}
 	return shardsToReassign, currentAssignments
 }
@@ -582,6 +621,8 @@ func findExecutorsToUnassign(namespaceState *store.NamespaceState, assignableExe
 	return executorsToUnassign
 }
 
+// updateAssignments places the missing replicas round robin, skipping executors that
+// already hold a replica of the shard.
 func (*namespaceProcessor) updateAssignments(shardsToReassign []string, activeExecutors []string, currentAssignments map[string][]string) {
 	if len(shardsToReassign) == 0 {
 		return
@@ -589,14 +630,23 @@ func (*namespaceProcessor) updateAssignments(shardsToReassign []string, activeEx
 
 	i := rand.Intn(len(activeExecutors))
 	for _, shardID := range shardsToReassign {
-		executorID := activeExecutors[i%len(activeExecutors)]
-		currentAssignments[executorID] = append(currentAssignments[executorID], shardID)
-		i++
+		for range activeExecutors {
+			executorID := activeExecutors[i%len(activeExecutors)]
+			i++
+			if slices.Contains(currentAssignments[executorID], shardID) {
+				continue
+			}
+			currentAssignments[executorID] = append(currentAssignments[executorID], shardID)
+			break
+		}
 	}
 }
 
 func applyMoves(currentAssignments map[string][]string, moves []plan.Move) error {
 	for _, move := range moves {
+		if slices.Contains(currentAssignments[move.To], move.ShardID) {
+			return fmt.Errorf("shard %s already has a replica on destination executor %s", move.ShardID, move.To)
+		}
 		idx := slices.Index(currentAssignments[move.From], move.ShardID)
 		if idx == -1 {
 			return fmt.Errorf("shard %s not found in source executor %s", move.ShardID, move.From)
@@ -614,11 +664,18 @@ func (p *namespaceProcessor) buildNewAssignmentsState(
 	namespaceState *store.NamespaceState,
 	currentAssignments map[string][]string,
 	executorsToUnassign map[string]struct{},
-	previousOwnersByShard map[string]string,
+	previousOwnersByShard store.ShardReplicas,
 	now time.Time,
 ) (newAssignments map[string]store.AssignedState, changedAssignments map[string]store.AssignedState) {
 	newAssignments = make(map[string]store.AssignedState, len(currentAssignments)+len(executorsToUnassign))
 	changedAssignments = make(map[string]store.AssignedState)
+
+	newOwnersByShard := make(store.ShardReplicas)
+	for executorID, shards := range currentAssignments {
+		for _, shardID := range shards {
+			newOwnersByShard[shardID] = append(newOwnersByShard[shardID], executorID)
+		}
+	}
 
 	for executorID, shards := range currentAssignments {
 		assignedShardsMap := make(map[string]*types.ShardAssignment)
@@ -638,7 +695,7 @@ func (p *namespaceProcessor) buildNewAssignmentsState(
 		assignedState := store.AssignedState{
 			AssignedShards:     assignedShardsMap,
 			LastUpdated:        lastUpdated,
-			ShardHandoverStats: p.buildHandoverStats(namespaceState, previousOwnersByShard, executorID, shards),
+			ShardHandoverStats: p.buildHandoverStats(namespaceState, previousOwnersByShard, newOwnersByShard, executorID, shards),
 		}
 		newAssignments[executorID] = assignedState
 		if !sameShards {
@@ -673,21 +730,23 @@ func shardSetsEqual(a map[string]*types.ShardAssignment, b map[string]*types.Sha
 
 func (p *namespaceProcessor) buildHandoverStats(
 	namespaceState *store.NamespaceState,
-	previousOwnersByShard map[string]string,
+	previousOwnersByShard store.ShardReplicas,
+	newOwnersByShard store.ShardReplicas,
 	executorID string,
 	shardIDs []string,
 ) map[string]store.ShardHandoverStats {
 	stats := make(map[string]store.ShardHandoverStats)
 	for _, shardID := range shardIDs {
-		previousOwner, hasPreviousOwner := previousOwnersByShard[shardID]
-		// If there is no previous owner, this is the first assignment of the shard,
-		// so skip updating handover stats.
-		if !hasPreviousOwner {
+		// A replica this executor already held is no handover.
+		if previousOwnersByShard.Holds(shardID, executorID) {
 			continue
 		}
 
-		// If the owner is unchanged, no handover occurred.
-		if previousOwner == executorID {
+		// The replica took over from a previous holder that no longer holds the shard.
+		// Without one it is the shard's first assignment or an added replica, so there is
+		// no handover to record.
+		previousOwner, hasPreviousOwner := departedReplica(previousOwnersByShard[shardID], newOwnersByShard[shardID])
+		if !hasPreviousOwner {
 			continue
 		}
 
@@ -720,6 +779,16 @@ func (p *namespaceProcessor) buildHandoverStats(
 		}
 	}
 	return stats
+}
+
+// departedReplica returns a previous holder of a shard that is not among its new holders.
+func departedReplica(previousOwners, newOwners []string) (string, bool) {
+	for _, previousOwner := range previousOwners {
+		if !slices.Contains(newOwners, previousOwner) {
+			return previousOwner, true
+		}
+	}
+	return "", false
 }
 
 func (p *namespaceProcessor) logRebalanceError(failureMessage, conflictMessage string, err error) {
@@ -772,9 +841,16 @@ func assignShardsToEmptyExecutors(currentAssignments map[string][]string) {
 			executorToSteelFrom := executorsWithShards[stealRound%len(executorsWithShards)]
 			stealRound++
 
-			stolenShard := currentAssignments[executorToSteelFrom][0]
+			// Replicas of one shard can sit on several sources, so skip any the empty executor already holds.
+			idx := slices.IndexFunc(currentAssignments[executorToSteelFrom], func(shardID string) bool {
+				return !slices.Contains(currentAssignments[emptyExecutor], shardID)
+			})
+			if idx == -1 {
+				continue
+			}
+			stolenShard := currentAssignments[executorToSteelFrom][idx]
 
-			currentAssignments[executorToSteelFrom] = currentAssignments[executorToSteelFrom][1:]
+			currentAssignments[executorToSteelFrom] = slices.Delete(currentAssignments[executorToSteelFrom], idx, idx+1)
 			currentAssignments[emptyExecutor] = append(currentAssignments[emptyExecutor], stolenShard)
 		}
 	}

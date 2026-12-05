@@ -16,6 +16,7 @@ type (
 		LoadBalancingMode             dynamicproperties.StringPropertyFnWithNamespaceFilters
 		MaxEtcdTxnOps                 dynamicproperties.IntPropertyFn
 		FixedShardNum                 dynamicproperties.IntPropertyFnWithNamespaceFilters
+		ReplicaCount                  dynamicproperties.IntPropertyFnWithNamespaceFilters
 		WriteExecutorValuesAsProtobuf dynamicproperties.BoolPropertyFn
 
 		LoadBalancingNaive  LoadBalancingNaiveConfig
@@ -99,6 +100,7 @@ func NewConfig(dc *dynamicconfig.Collection) *Config {
 		LoadBalancingMode:             dc.GetStringPropertyFilteredByNamespace(dynamicproperties.ShardDistributorLoadBalancingMode),
 		MaxEtcdTxnOps:                 dc.GetIntProperty(dynamicproperties.ShardDistributorMaxEtcdTxnOps),
 		FixedShardNum:                 dc.GetIntPropertyFilteredByNamespace(dynamicproperties.ShardDistributorFixedShardNum),
+		ReplicaCount:                  dc.GetIntPropertyFilteredByNamespace(dynamicproperties.ShardDistributorReplicaCount),
 		WriteExecutorValuesAsProtobuf: dc.GetBoolProperty(dynamicproperties.ShardDistributorWriteExecutorValuesAsProtobuf),
 
 		LoadBalancingNaive: LoadBalancingNaiveConfig{
@@ -147,6 +149,15 @@ func EffectiveNamespace(ns Namespace, fixedShardNum int) Namespace {
 	}
 	ns.ShardNum = int64(fixedShardNum)
 	return ns
+}
+
+// GetReplicaCount returns the configured replica count of a namespace, at least 1.
+// A Config without the property, as many tests build, counts as 1.
+func (c *Config) GetReplicaCount(namespace string) int {
+	if c == nil || c.ReplicaCount == nil {
+		return 1
+	}
+	return max(c.ReplicaCount(namespace), 1)
 }
 
 var _ yaml.Unmarshaler = (*YamlNode)(nil)

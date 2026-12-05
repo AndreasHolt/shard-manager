@@ -81,7 +81,7 @@ func PrepareShardStatistics(
 func PrepareAssignmentStatistics(
 	cfg *config.Config,
 	namespace string,
-	previousOwnersByShard map[string]string,
+	previousOwnersByShard store.ShardReplicas,
 	newAssignments map[string]store.AssignedState,
 	previousStatistics map[string]store.ShardStatistics,
 	assignmentTime time.Time,

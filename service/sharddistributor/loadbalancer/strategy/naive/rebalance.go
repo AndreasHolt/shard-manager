@@ -3,6 +3,7 @@ package naive
 import (
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/cadence-workflow/shard-manager/common/log"
 	"github.com/cadence-workflow/shard-manager/common/log/tag"
@@ -64,6 +65,21 @@ func PlanRebalance(
 			}
 			hottestShardLoad = maxShardLoad
 		}
+	}
+
+	// Two replicas of a shard never share an executor, so take the hottest shard the coldest executor does not hold.
+	hottestShardID, hottestShardLoad = "", 0
+	for _, shardID := range currentAssignments[hottestExecutorID] {
+		if slices.Contains(currentAssignments[coldestExecutorID], shardID) {
+			continue
+		}
+		if hottestShardID == "" || shardLoad[shardID] >= hottestShardLoad {
+			hottestShardID = shardID
+			hottestShardLoad = shardLoad[shardID]
+		}
+	}
+	if hottestShardID == "" {
+		return nil, nil
 	}
 
 	// no rebalance if a deviation between coldest and hottest executors less than maxDeviation

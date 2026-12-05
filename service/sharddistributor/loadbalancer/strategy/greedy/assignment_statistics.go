@@ -9,7 +9,7 @@ import (
 // PrepareAssignmentStatistics returns complete statistics maps for executors
 // affected by an assignment change.
 func PrepareAssignmentStatistics(
-	previousOwnersByShard map[string]string,
+	previousOwnersByShard store.ShardReplicas,
 	newAssignments map[string]store.AssignedState,
 	previousStatistics map[string]store.ShardStatistics,
 	now time.Time,
@@ -26,19 +26,18 @@ func PrepareAssignmentStatistics(
 }
 
 func findAffectedExecutors(
-	previousOwnersByShard map[string]string,
+	previousOwnersByShard store.ShardReplicas,
 	newAssignments map[string]store.AssignedState,
 ) map[string]struct{} {
 	executorsAffectedByAssignmentChange := make(map[string]struct{})
 	for newOwnerID, assignedState := range newAssignments {
 		for shardID := range assignedState.AssignedShards {
-			previousOwnerID, previouslyAssigned := previousOwnersByShard[shardID]
-			if previouslyAssigned && previousOwnerID == newOwnerID {
+			if previousOwnersByShard.Holds(shardID, newOwnerID) {
 				continue
 			}
 
 			executorsAffectedByAssignmentChange[newOwnerID] = struct{}{}
-			if previouslyAssigned {
+			for _, previousOwnerID := range previousOwnersByShard[shardID] {
 				executorsAffectedByAssignmentChange[previousOwnerID] = struct{}{}
 			}
 		}
@@ -48,7 +47,7 @@ func findAffectedExecutors(
 
 func buildStatisticsUpdates(
 	executorsAffectedByAssignmentChange map[string]struct{},
-	previousOwnersByShard map[string]string,
+	previousOwnersByShard store.ShardReplicas,
 	newAssignments map[string]store.AssignedState,
 	previousStatistics map[string]store.ShardStatistics,
 	now time.Time,
@@ -58,9 +57,9 @@ func buildStatisticsUpdates(
 		assignedState := newAssignments[executorID]
 		statisticsByShard := make(map[string]store.ShardStatistics, len(assignedState.AssignedShards))
 		for shardID := range assignedState.AssignedShards {
-			previousOwnerID, hadPreviousOwner := previousOwnersByShard[shardID]
+			hadPreviousOwner := len(previousOwnersByShard[shardID]) > 0
 			shardStatistics, hasPreviousStatistics := previousStatistics[shardID]
-			sameOwner := hadPreviousOwner && previousOwnerID == executorID
+			sameOwner := previousOwnersByShard.Holds(shardID, executorID)
 			hasStatisticsFromPreviousAssignment := hadPreviousOwner && hasPreviousStatistics
 
 			if !sameOwner {

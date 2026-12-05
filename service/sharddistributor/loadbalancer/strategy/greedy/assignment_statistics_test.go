@@ -46,11 +46,11 @@ func TestPrepareAssignmentStatistics(t *testing.T) {
 		sourceShardID:      sourceShardStatistics,
 		destinationShardID: destinationShardStatistics,
 	}
-	previousOwnersByShard := map[string]string{
-		movedShardID:            sourceExecutorID,
-		sourceShardID:           sourceExecutorID,
-		unmeasuredSourceShardID: sourceExecutorID,
-		destinationShardID:      destinationExecutorID,
+	previousOwnersByShard := store.ShardReplicas{
+		movedShardID:            {sourceExecutorID},
+		sourceShardID:           {sourceExecutorID},
+		unmeasuredSourceShardID: {sourceExecutorID},
+		destinationShardID:      {destinationExecutorID},
 	}
 	newAssignments := map[string]store.AssignedState{
 		sourceExecutorID: {

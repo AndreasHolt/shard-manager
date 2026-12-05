@@ -325,6 +325,15 @@ const (
 	// Allowed filters: namespace
 	ShardDistributorFixedShardNum
 
+	// ShardDistributorReplicaCount is the number of executors each shard of a namespace is assigned to.
+	// Replicas are equal, with no roles, and two replicas of a shard never share an executor.
+	// When fewer assignable executors exist, the leader places one replica per executor.
+	// KeyName: shardDistributor.replicaCount
+	// Value type: Int
+	// Default value: 1
+	// Allowed filters: namespace
+	ShardDistributorReplicaCount
+
 	// LastIntKey must be the last one in this const group
 	LastIntKey
 )
@@ -524,6 +533,12 @@ var IntKeys = map[IntKey]DynamicInt{
 		Filters:      []Filter{Namespace},
 		Description:  "ShardDistributorFixedShardNum overrides the number of shards of a namespace. A positive value overrides the namespace's shardNum from the static config, zero or a negative value keeps the static config. Only change it while the namespace has no heartbeating executors",
 		DefaultValue: 0,
+	},
+	ShardDistributorReplicaCount: {
+		KeyName:      "shardDistributor.replicaCount",
+		Filters:      []Filter{Namespace},
+		Description:  "ShardDistributorReplicaCount is the number of executors each shard of a namespace is assigned to. Replicas are equal and never share an executor",
+		DefaultValue: 1,
 	},
 }
 

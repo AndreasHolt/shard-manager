@@ -181,15 +181,27 @@ func (ns *NamespaceState) CountExecutorsByStatus() map[types.ExecutorStatus]int 
 	return counts
 }
 
-// ShardOwners flattens the per-executor assignments into a shardID -> executorID lookup
-func (ns *NamespaceState) ShardOwners() map[string]string {
-	owners := make(map[string]string)
+// ShardReplicas maps each shard to the executors it is assigned to.
+type ShardReplicas map[string][]string
+
+// Holds reports whether executorID holds a replica of shardID.
+func (r ShardReplicas) Holds(shardID, executorID string) bool {
+	return slices.Contains(r[shardID], executorID)
+}
+
+// ShardReplicas inverts the per-executor assignments into a shardID -> executor IDs lookup.
+// Executor IDs are sorted.
+func (ns *NamespaceState) ShardReplicas() ShardReplicas {
+	replicas := make(ShardReplicas)
 	for executorID, assigned := range ns.ShardAssignments {
 		for shardID := range assigned.AssignedShards {
-			owners[shardID] = executorID
+			replicas[shardID] = append(replicas[shardID], executorID)
 		}
 	}
-	return owners
+	for _, executorIDs := range replicas {
+		slices.Sort(executorIDs)
+	}
+	return replicas
 }
 
 func (ns *NamespaceState) IsShardDrained(shardID string) bool {

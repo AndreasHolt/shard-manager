@@ -337,6 +337,10 @@ func findBestShardForMove(
 		if _, ok := movedShards[shard]; ok {
 			continue
 		}
+		// Two replicas of a shard never share an executor.
+		if slices.Contains(currentAssignments[destination], shard) {
+			continue
+		}
 
 		stats, ok := shardStats[shard]
 		if !ok || !hasSmoothedLoadUpdate(stats) {

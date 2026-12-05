@@ -67,7 +67,7 @@ func TestNamespaceState_CountExecutorsByStatus(t *testing.T) {
 	}
 }
 
-func TestNamespaceState_ShardOwners(t *testing.T) {
+func TestNamespaceState_ShardReplicas(t *testing.T) {
 	ready := func(shards ...string) AssignedState {
 		assigned := make(map[string]*types.ShardAssignment, len(shards))
 		for _, shard := range shards {
@@ -80,11 +80,11 @@ func TestNamespaceState_ShardOwners(t *testing.T) {
 		name             string
 		executors        map[string]HeartbeatState
 		shardAssignments map[string]AssignedState
-		expected         map[string]string
+		expected         ShardReplicas
 	}{
 		{
 			name:     "empty state",
-			expected: map[string]string{},
+			expected: ShardReplicas{},
 		},
 		{
 			name: "all assignments are flattened",
@@ -96,10 +96,21 @@ func TestNamespaceState_ShardOwners(t *testing.T) {
 				"exec-1": ready("shard-1", "shard-2"),
 				"exec-2": ready("shard-3"),
 			},
-			expected: map[string]string{
-				"shard-1": "exec-1",
-				"shard-2": "exec-1",
-				"shard-3": "exec-2",
+			expected: ShardReplicas{
+				"shard-1": {"exec-1"},
+				"shard-2": {"exec-1"},
+				"shard-3": {"exec-2"},
+			},
+		},
+		{
+			name: "replicas of a shard are listed in executor order",
+			shardAssignments: map[string]AssignedState{
+				"exec-2": ready("shard-1"),
+				"exec-1": ready("shard-1", "shard-2"),
+			},
+			expected: ShardReplicas{
+				"shard-1": {"exec-1", "exec-2"},
+				"shard-2": {"exec-1"},
 			},
 		},
 		{
@@ -114,10 +125,10 @@ func TestNamespaceState_ShardOwners(t *testing.T) {
 				"exec-draining": ready("shard-2"),
 				"exec-drained":  ready("shard-3"),
 			},
-			expected: map[string]string{
-				"shard-1": "exec-active",
-				"shard-2": "exec-draining",
-				"shard-3": "exec-drained",
+			expected: ShardReplicas{
+				"shard-1": {"exec-active"},
+				"shard-2": {"exec-draining"},
+				"shard-3": {"exec-drained"},
 			},
 		},
 	}
@@ -129,7 +140,7 @@ func TestNamespaceState_ShardOwners(t *testing.T) {
 					ShardAssignments: tt.shardAssignments,
 				},
 				Executors: tt.executors}
-			assert.Equal(t, tt.expected, ns.ShardOwners())
+			assert.Equal(t, tt.expected, ns.ShardReplicas())
 		})
 	}
 }

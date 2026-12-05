@@ -1173,9 +1173,9 @@ func TestBuildHandoverStats(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			previousOwners := make(map[string]string)
+			previousOwners := make(store.ShardReplicas)
 			if tc.previousOwner != "" {
-				previousOwners[shardID] = tc.previousOwner
+				previousOwners[shardID] = []string{tc.previousOwner}
 			}
 			drainedShards := make(map[string]struct{})
 			if tc.drained {
@@ -1191,6 +1191,7 @@ func TestBuildHandoverStats(t *testing.T) {
 					DrainedHosts: tc.drainedHosts,
 				},
 				previousOwners,
+				store.ShardReplicas{shardID: {newExecutorID}},
 				newExecutorID,
 				[]string{shardID},
 			)
@@ -1212,8 +1213,8 @@ func TestBuildHandoverStats_MultipleShards(t *testing.T) {
 	now := time.Now().UTC()
 	executorID := "exec-1"
 	shardIDs := []string{"shard-1", "shard-2"}
-	previousOwners := map[string]string{
-		"shard-1": "old-active",
+	previousOwners := store.ShardReplicas{
+		"shard-1": {"old-active"},
 	}
 	namespaceState := &store.NamespaceState{
 		Executors: map[string]store.HeartbeatState{
@@ -1230,7 +1231,7 @@ func TestBuildHandoverStats_MultipleShards(t *testing.T) {
 		},
 	}
 
-	stats := processor.buildHandoverStats(namespaceState, previousOwners, executorID, shardIDs)
+	stats := processor.buildHandoverStats(namespaceState, previousOwners, store.ShardReplicas{"shard-1": {executorID}, "shard-2": {executorID}}, executorID, shardIDs)
 
 	assert.Equal(t, expected, stats)
 }
@@ -1279,7 +1280,7 @@ func TestBuildNewAssignmentsState_OnlyChangedExecutors(t *testing.T) {
 		namespaceState,
 		currentAssignments,
 		executorsToUnassign,
-		namespaceState.ShardOwners(),
+		namespaceState.ShardReplicas(),
 		now,
 	)
 
@@ -1600,7 +1601,7 @@ func TestEmitMaxOwnersPerShardMetric(t *testing.T) {
 				).Return()
 			}
 
-			processor.emitMaxOwnersPerShardMetric(tt.shardAssignments, metricsScope)
+			processor.emitMaxOwnersPerShardMetric(tt.shardAssignments, 1, metricsScope)
 
 		})
 	}

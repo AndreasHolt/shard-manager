@@ -284,6 +284,7 @@ const (
 	ShardDistributorTotalExecutors
 	ShardDistributorOldestExecutorHeartbeatLag
 	ShardDistributorMaxExecutorsPerShard
+	ShardDistributorUnderReplicatedShards
 
 	ShardDistributorStoreExecutorNotFound
 	ShardDistributorStoreShardStatisticsSkipped
@@ -364,6 +365,7 @@ var MetricDefs = map[ServiceIdx]map[MetricIdx]metricDefinition{
 		ShardDistributorTotalExecutors:             {metricName: "shard_distributor_total_executors", metricType: Gauge},
 		ShardDistributorOldestExecutorHeartbeatLag: {metricName: "shard_distributor_oldest_executor_heartbeat_lag", metricType: Gauge},
 		ShardDistributorMaxExecutorsPerShard:       {metricName: "shard_distributor_max_executors_per_shard", metricType: Gauge},
+		ShardDistributorUnderReplicatedShards:      {metricName: "shard_distributor_under_replicated_shards", metricType: Gauge},
 
 		ShardDistributorStoreExecutorNotFound:                       {metricName: "shard_distributor_store_executor_not_found", metricType: Counter},
 		ShardDistributorStoreShardStatisticsSkipped:                 {metricName: "shard_distributor_store_shard_statistics_skipped", metricType: Counter},
