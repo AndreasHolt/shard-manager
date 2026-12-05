@@ -1,0 +1,38 @@
+rpc:
+  grpcPort: 7943
+  bindOnLocalHost: true
+
+pprof:
+  port: 7942
+
+clusterGroupMetadata:
+  currentClusterName: "cluster0"
+
+dynamicconfig:
+  client: filebased
+  filebased:
+    filepath: "config/dynamicconfig/development.yaml"
+    pollInterval: "2s"
+
+shardDistribution:
+  election:
+    failedElectionCooldown: 1s
+  namespaces:
+    - name: replica-demo
+      type: fixed
+      shardNum: 8
+  leaderStore:
+    storageParams:
+      endpoints:
+        - localhost:2379
+      dialTimeout: 1s
+      prefix: "leader"
+  store:
+    storageParams:
+      endpoints:
+        - localhost:2379
+      dialTimeout: 1s
+      prefix: "store"
+  process:
+    period: 2s
+    heartbeatTTL: 2s

@@ -1,0 +1,4 @@
+shardDistributor.replicaCount:
+- value: 3
+  constraints:
+    namespace: replica-demo
