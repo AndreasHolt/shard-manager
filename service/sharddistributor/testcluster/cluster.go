@@ -26,9 +26,8 @@ import (
 	"github.com/cadence-workflow/shard-manager/common/metrics"
 	"github.com/cadence-workflow/shard-manager/common/types"
 	"github.com/cadence-workflow/shard-manager/service/sharddistributor/config"
+	"github.com/cadence-workflow/shard-manager/service/sharddistributor/invariant"
 	"github.com/cadence-workflow/shard-manager/service/sharddistributor/sharddistributorfx"
-	"github.com/cadence-workflow/shard-manager/service/sharddistributor/store/etcd"
-	"github.com/cadence-workflow/shard-manager/service/sharddistributor/store/etcd/testhelper"
 )
 
 const (
@@ -37,9 +36,9 @@ const (
 	namespace       = "test-namespace"
 	defaultShardNum = 8
 
-	// etcd's minimum lease TTL, which is the shortest leadership term the leader store accepts.
-	leadershipTerm         = 2 * time.Second
 	failedElectionCooldown = time.Second
+	// heartbeatTTL is how long the server waits for a heartbeat before it treats an executor as gone.
+	heartbeatTTL = 10 * time.Second
 
 	waitTimeout  = 30 * time.Second
 	pollInterval = 50 * time.Millisecond
@@ -49,9 +48,11 @@ const (
 type Options struct {
 	// ShardNum is the number of shards in the cluster's namespace.
 	ShardNum int64
+	// HandoverWindow is the longest a shard may run on more than one executor. Zero means the heartbeat TTL.
+	HandoverWindow time.Duration
 }
 
-// Cluster is a running shard distributor with one fixed namespace, backed by etcd.
+// Cluster is a running shard distributor with one fixed namespace.
 type Cluster struct {
 	Namespace string
 	ShardNum  int64
@@ -59,9 +60,15 @@ type Cluster struct {
 	// API is the client operators use, and ExecutorAPI the one executors heartbeat with.
 	API         sharddistributor.Client
 	ExecutorAPI sharddistributorexecutor.Client
+
+	handoverWindow time.Duration
+	shardLog       *shardLog
+	revisions      revisionSource
 }
 
 // New starts a cluster that is stopped when the test ends.
+// When the test ends the cluster also checks the recorded history against the invariant package's rules,
+// and fails the test for every violation.
 func New(t *testing.T, options Options) *Cluster {
 	t.Helper()
 
@@ -69,11 +76,16 @@ func New(t *testing.T, options Options) *Cluster {
 	if shardNum == 0 {
 		shardNum = defaultShardNum
 	}
+	handoverWindow := options.HandoverWindow
+	if handoverWindow == 0 {
+		handoverWindow = heartbeatTTL
+	}
 
-	storeCluster := testhelper.SetupStoreTestCluster(t)
-	shardDistribution := storeCluster.SDConfig
+	backend := newEtcdBackend(t, namespace)
+	shardDistribution := backend.config
 	shardDistribution.Namespaces = []config.Namespace{{Name: namespace, Type: config.NamespaceTypeFixed, ShardNum: shardNum}}
-	shardDistribution.Process.Period = leadershipTerm
+	shardDistribution.Process.Period = backend.leadershipTerm
+	shardDistribution.Process.HeartbeatTTL = heartbeatTTL
 	shardDistribution.Election.FailedElectionCooldown = failedElectionCooldown
 
 	dispatcher := newDispatcher(t)
@@ -90,7 +102,7 @@ func New(t *testing.T, options Options) *Cluster {
 				return dispatcher, dispatcher
 			},
 		),
-		etcd.Module,
+		backend.module,
 		sharddistributorfx.Module,
 		fx.Invoke(registerProcedures),
 	)
@@ -102,11 +114,32 @@ func New(t *testing.T, options Options) *Cluster {
 	apiClient := clientgrpc.NewShardDistributorClient(apiYARPCClient)
 	executorAPIYARPCClient := sharddistributorv1.NewShardDistributorExecutorAPIYARPCClient(clientConfig)
 
-	return &Cluster{
-		Namespace:   namespace,
-		ShardNum:    shardNum,
-		API:         timeoutwrapper.NewShardDistributorClient(apiClient, timeoutwrapper.ShardDistributorDefaultTimeout),
-		ExecutorAPI: clientgrpc.NewShardDistributorExecutorClient(executorAPIYARPCClient),
+	cluster := &Cluster{
+		Namespace:      namespace,
+		ShardNum:       shardNum,
+		API:            timeoutwrapper.NewShardDistributorClient(apiClient, timeoutwrapper.ShardDistributorDefaultTimeout),
+		ExecutorAPI:    clientgrpc.NewShardDistributorExecutorClient(executorAPIYARPCClient),
+		handoverWindow: handoverWindow,
+		shardLog:       &shardLog{},
+		revisions:      backend.revisions,
+	}
+	// Cleanups run in reverse order, so this runs after every executor has stopped and before the server stops.
+	t.Cleanup(func() { cluster.checkInvariants(t) })
+	return cluster
+}
+
+// History returns the assignments the store has committed and the shard starts and stops of the executors so far.
+func (c *Cluster) History() invariant.History {
+	return invariant.History{Revisions: c.revisions.Revisions(), Events: c.shardLog.snapshot(), End: time.Now()}
+}
+
+// checkInvariants fails the test for every rule the recorded history breaks.
+func (c *Cluster) checkInvariants(t *testing.T) {
+	t.Helper()
+
+	c.revisions.Sync(t)
+	for _, violation := range invariant.Check(c.History(), invariant.Config{HandoverWindow: c.handoverWindow}) {
+		t.Errorf("invariant violated: %s", violation)
 	}
 }
 
