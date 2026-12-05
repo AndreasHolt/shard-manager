@@ -89,6 +89,29 @@ func (s *spectatorImpl) GetShardOwner(ctx context.Context, shardKey string) (*Sh
 	}, nil
 }
 
+func (s *spectatorImpl) GetShardReplicas(ctx context.Context, shardKey string) ([]*ShardOwner, error) {
+	replicas, drained, err := s.registry.lookupReplicas(ctx, shardKey)
+	if err != nil {
+		return nil, fmt.Errorf("lookup shard replicas: %w", err)
+	}
+	if drained {
+		return nil, &types.ShardDrainedError{
+			Namespace: s.namespace,
+			ShardKey:  shardKey,
+		}
+	}
+	if len(replicas) > 0 {
+		return replicas, nil
+	}
+
+	// The shard distributor answers with a single owner, which is one replica.
+	owner, err := s.GetShardOwner(ctx, shardKey)
+	if err != nil {
+		return nil, err
+	}
+	return []*ShardOwner{owner}, nil
+}
+
 func (s *spectatorImpl) GetShardNum(ctx context.Context) (int64, error) {
 	shardNum, err := s.registry.getShardNum(ctx)
 	if err != nil {

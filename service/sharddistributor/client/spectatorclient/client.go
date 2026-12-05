@@ -71,8 +71,13 @@ type Spectator interface {
 	Start(ctx context.Context) error
 	Stop()
 
-	// GetShardOwner returns the owner of a shard
+	// GetShardOwner returns the owner of a shard. With replicas it is the designated replica,
+	// which every spectator and the shard distributor agree on.
 	GetShardOwner(ctx context.Context, shardKey string) (*ShardOwner, error)
+
+	// GetShardReplicas returns every executor holding a replica of a shard, sorted by executor ID.
+	// The owner is one of them.
+	GetShardReplicas(ctx context.Context, shardKey string) ([]*ShardOwner, error)
 
 	// GetShardNum returns the number of shards in the namespace, once the first state has arrived
 	GetShardNum(ctx context.Context) (int64, error)

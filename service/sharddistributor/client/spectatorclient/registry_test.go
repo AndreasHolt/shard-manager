@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cadence-workflow/shard-manager/common/types"
+	"github.com/cadence-workflow/shard-manager/service/sharddistributor/client/clientcommon"
 )
 
 func TestRegistryLookup(t *testing.T) {
@@ -43,6 +44,29 @@ func TestRegistryLookup(t *testing.T) {
 			assert.Equal(t, tt.wantOwner, owner.ExecutorID)
 		})
 	}
+}
+
+func TestRegistryReplicas(t *testing.T) {
+	r := newRegistry()
+	r.applyPolled(&types.WatchNamespaceStateResponse{
+		Executors: []*types.ExecutorShardAssignment{
+			{ExecutorID: "executor-2", AssignedShards: []*types.Shard{{ShardKey: "shard-1"}}},
+			{ExecutorID: "executor-1", AssignedShards: []*types.Shard{{ShardKey: "shard-1"}, {ShardKey: "shard-2"}}},
+			{ExecutorID: "executor-3", AssignedShards: []*types.Shard{{ShardKey: "shard-1"}}},
+		},
+	})
+
+	replicas, _, err := r.lookupReplicas(context.Background(), "shard-1")
+	require.NoError(t, err)
+	executorIDs := make([]string, 0, len(replicas))
+	for _, replica := range replicas {
+		executorIDs = append(executorIDs, replica.ExecutorID)
+	}
+	assert.Equal(t, []string{"executor-1", "executor-2", "executor-3"}, executorIDs)
+
+	owner, _, err := r.lookup(context.Background(), "shard-1")
+	require.NoError(t, err)
+	assert.Equal(t, clientcommon.DesignatedReplica("shard-1", executorIDs), owner.ExecutorID, "the owner is the designated replica the server also picks")
 }
 
 func TestRegistryApplyReplacesState(t *testing.T) {

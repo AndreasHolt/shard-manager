@@ -126,6 +126,41 @@ func TestLoadBalance_SkipsNonBeneficialHotShard(t *testing.T) {
 	assert.False(t, slices.Contains(currentAssignments[execB], "hot"))
 }
 
+// TestLoadBalance_SkipsShardHeldByDestination verifies a replica never moves onto an executor holding the shard,
+// and the next-best shard moves instead.
+func TestLoadBalance_SkipsShardHeldByDestination(t *testing.T) {
+	cfg := testGreedyConfig()
+
+	execA, execB := "exec-A", "exec-B"
+	now := time.Now().UTC()
+
+	// "best" would balance best, but exec-B already holds a replica of it. "moved" is in its cooldown.
+	currentAssignments := map[string][]string{
+		execA: {"best", "next", "moved"},
+		execB: {"best"},
+	}
+	namespaceState := &store.NamespaceState{
+		AssignmentState: store.AssignmentState{
+			ShardAssignments: map[string]store.AssignedState{
+				execA: {AssignedShards: map[string]*types.ShardAssignment{"best": {}, "next": {}, "moved": {}}},
+				execB: {AssignedShards: map[string]*types.ShardAssignment{"best": {}}},
+			},
+		},
+		Executors: map[string]store.HeartbeatState{
+			execA: {Status: types.ExecutorStatusACTIVE, LastHeartbeat: now},
+			execB: {Status: types.ExecutorStatusACTIVE, LastHeartbeat: now},
+		},
+		ShardStats: map[string]store.ShardStatistics{
+			"best":  {SmoothedLoad: 2, LastUpdateTime: now},
+			"next":  {SmoothedLoad: 1, LastUpdateTime: now},
+			"moved": {SmoothedLoad: 5, LastUpdateTime: now, LastMoveTime: now},
+		}}
+
+	moves, err := PlanRebalance(cfg, testNamespace, namespaceState, currentAssignments, now, log.NewNoop(), metrics.NoopScope)
+	require.NoError(t, err)
+	assert.Equal(t, []plan.Move{{ShardID: "next", From: execA, To: execB}}, moves)
+}
+
 func TestFindBestShardForMove_MinimumLoad(t *testing.T) {
 	now := time.Now().UTC()
 

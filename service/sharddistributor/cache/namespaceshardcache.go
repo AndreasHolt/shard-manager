@@ -14,6 +14,7 @@ import (
 	"github.com/cadence-workflow/shard-manager/common/clock"
 	"github.com/cadence-workflow/shard-manager/common/log"
 	"github.com/cadence-workflow/shard-manager/common/log/tag"
+	"github.com/cadence-workflow/shard-manager/service/sharddistributor/client/clientcommon"
 	"github.com/cadence-workflow/shard-manager/service/sharddistributor/store"
 )
 
@@ -279,9 +280,9 @@ func (c *shardCache) refreshNamespaceState(ctx context.Context) (bool, error) {
 }
 
 func (c *shardCache) applyNamespaceState(state *store.AssignmentState) bool {
-	shardToExecutor := make(map[string]*store.ShardOwner)
 	executorState := make(map[*store.ShardOwner][]string)
 	shardOwners := make(map[string]*store.ShardOwner)
+	shardReplicas := make(map[string][]string)
 
 	for executorID, executorMetadata := range state.ExecutorMetadata {
 		shardOwner := getOrCreateShardOwner(shardOwners, executorID)
@@ -289,13 +290,19 @@ func (c *shardCache) applyNamespaceState(state *store.AssignmentState) bool {
 		if assigned, ok := state.ShardAssignments[executorID]; ok {
 			shardIDs := make([]string, 0, len(assigned.AssignedShards))
 			for shardID := range assigned.AssignedShards {
-				shardToExecutor[shardID] = shardOwner
+				shardReplicas[shardID] = append(shardReplicas[shardID], executorID)
 				shardIDs = append(shardIDs, shardID)
 			}
 			executorState[shardOwner] = shardIDs
 		}
 
 		maps.Copy(shardOwner.Metadata, executorMetadata)
+	}
+
+	// A shard can have several replicas. The owner is the designated one, which spectators pick the same way.
+	shardToExecutor := make(map[string]*store.ShardOwner, len(shardReplicas))
+	for shardID, executorIDs := range shardReplicas {
+		shardToExecutor[shardID] = shardOwners[clientcommon.DesignatedReplica(shardID, executorIDs)]
 	}
 
 	return c.replaceNamespaceState(state.Revision, state.AssignmentRevision, shardToExecutor, executorState, state.DrainedShards, state.Ranges)

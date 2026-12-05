@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/cadence-workflow/shard-manager/common/types"
+	"github.com/cadence-workflow/shard-manager/service/sharddistributor/client/clientcommon"
 	csync "github.com/cadence-workflow/shard-manager/service/sharddistributor/client/spectatorclient/sync"
 )
 
@@ -15,8 +17,10 @@ var errStoppedBeforeState = errors.New("spectator stopped before receiving state
 // registry is the namespace state the spectator routes on. The stream and the poller both update it.
 type registry struct {
 	mu sync.RWMutex
-	// Map from shard ID to shard owner (executor ID + metadata)
+	// Map from shard ID to shard owner (executor ID + metadata), the designated replica
 	shardToOwner map[string]*ShardOwner
+	// Map from shard ID to every replica of the shard, sorted by executor ID
+	shardToReplicas map[string][]*ShardOwner
 	// drainedShards is the local drain set
 	drainedShards map[string]struct{}
 	// shardNum is the number of shards in the namespace, zero from servers that do not send it
@@ -36,22 +40,22 @@ func newRegistry() *registry {
 // applyStreamed applies state the stream delivered. The revision counts as delivered even when the
 // state is refused, so a stream sending stale state still looks behind.
 func (r *registry) applyStreamed(response *types.WatchNamespaceStateResponse) bool {
-	shardToOwner, drainedShards := buildState(response)
+	shardToOwner, shardToReplicas, drainedShards := buildState(response)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	r.streamed = response.AssignmentRevision
-	return r.replace(response.AssignmentRevision, response.ShardNum, shardToOwner, drainedShards)
+	return r.replace(response.AssignmentRevision, response.ShardNum, shardToOwner, shardToReplicas, drainedShards)
 }
 
 func (r *registry) applyPolled(response *types.WatchNamespaceStateResponse) bool {
-	shardToOwner, drainedShards := buildState(response)
+	shardToOwner, shardToReplicas, drainedShards := buildState(response)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	return r.replace(response.AssignmentRevision, response.ShardNum, shardToOwner, drainedShards)
+	return r.replace(response.AssignmentRevision, response.ShardNum, shardToOwner, shardToReplicas, drainedShards)
 }
 
 // resetStreamed marks that the current stream has delivered nothing yet.
@@ -64,7 +68,7 @@ func (r *registry) resetStreamed() {
 
 // replace swaps in the state and reports whether it did. State older than the applied state is refused.
 // Callers hold the lock.
-func (r *registry) replace(revision, shardNum int64, shardToOwner map[string]*ShardOwner, drainedShards map[string]struct{}) bool {
+func (r *registry) replace(revision, shardNum int64, shardToOwner map[string]*ShardOwner, shardToReplicas map[string][]*ShardOwner, drainedShards map[string]struct{}) bool {
 	// Refused state releases waiters too, since the held state is newer.
 	r.ready.Done()
 	// Old servers send no revision (0), so their state is always applied.
@@ -72,6 +76,7 @@ func (r *registry) replace(revision, shardNum int64, shardToOwner map[string]*Sh
 		return false
 	}
 	r.shardToOwner = shardToOwner
+	r.shardToReplicas = shardToReplicas
 	r.drainedShards = drainedShards
 	// Servers that predate the shard count send none, and polls can reach them during a rollout.
 	if shardNum != 0 {
@@ -81,24 +86,38 @@ func (r *registry) replace(revision, shardNum int64, shardToOwner map[string]*Sh
 	return true
 }
 
-func buildState(response *types.WatchNamespaceStateResponse) (map[string]*ShardOwner, map[string]struct{}) {
+func buildState(response *types.WatchNamespaceStateResponse) (map[string]*ShardOwner, map[string][]*ShardOwner, map[string]struct{}) {
 	// Build inverted map: shard ID -> shard owner (executor ID + metadata)
-	shardToOwner := make(map[string]*ShardOwner)
+	// A shard listed under several executors has a replica on each. The owner is the designated
+	// replica, which the server picks the same way.
+	owners := make(map[string]*ShardOwner, len(response.Executors))
+	shardReplicas := make(map[string][]string)
 	for _, executor := range response.Executors {
-		owner := &ShardOwner{
+		owners[executor.ExecutorID] = &ShardOwner{
 			ExecutorID: executor.ExecutorID,
 			Metadata:   executor.Metadata,
 		}
 		for _, shard := range executor.AssignedShards {
-			shardToOwner[shard.ShardKey] = owner
+			shardReplicas[shard.ShardKey] = append(shardReplicas[shard.ShardKey], executor.ExecutorID)
 		}
+	}
+	shardToOwner := make(map[string]*ShardOwner, len(shardReplicas))
+	shardToReplicas := make(map[string][]*ShardOwner, len(shardReplicas))
+	for shardKey, executorIDs := range shardReplicas {
+		shardToOwner[shardKey] = owners[clientcommon.DesignatedReplica(shardKey, executorIDs)]
+		slices.Sort(executorIDs)
+		replicas := make([]*ShardOwner, 0, len(executorIDs))
+		for _, executorID := range executorIDs {
+			replicas = append(replicas, owners[executorID])
+		}
+		shardToReplicas[shardKey] = replicas
 	}
 
 	drainedShards := make(map[string]struct{}, len(response.DrainedShardKeys))
 	for _, shardKey := range response.DrainedShardKeys {
 		drainedShards[shardKey] = struct{}{}
 	}
-	return shardToOwner, drainedShards
+	return shardToOwner, shardToReplicas, drainedShards
 }
 
 // lookup waits until state has been applied or the registry is closed.
@@ -112,6 +131,19 @@ func (r *registry) lookup(ctx context.Context, shardKey string) (owner *ShardOwn
 
 	_, drained = r.drainedShards[shardKey]
 	return r.shardToOwner[shardKey], drained, nil
+}
+
+// lookupReplicas waits like lookup, then returns every replica of the shard.
+func (r *registry) lookupReplicas(ctx context.Context, shardKey string) (replicas []*ShardOwner, drained bool, err error) {
+	if err := r.ready.Wait(ctx); err != nil {
+		return nil, false, fmt.Errorf("wait for first state: %w", err)
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	_, drained = r.drainedShards[shardKey]
+	return slices.Clone(r.shardToReplicas[shardKey]), drained, nil
 }
 
 // getShardNum waits like lookup, then returns the shard count of the applied state.

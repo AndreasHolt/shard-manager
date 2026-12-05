@@ -24,27 +24,33 @@ func TestInboundMiddleware(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	timeSource := clock.NewMockedTimeSource()
 	p, _ := (&ShardProcessorFactory{TimeSource: timeSource}).NewShardProcessor("12")
-	// With 16 shards "user-1" hashes onto shard 12. This host owns it for the first request only.
-	spectator := spectatorWithOwners(ctrl, "12", "executor-1", "executor-2")
+	// With 16 shards "user-1" hashes onto shard 12. This host holds a replica for the first and third requests,
+	// and the third time it is not the designated owner.
+	spectator := spectatorWithReplicas(ctrl, "12", []string{"executor-1"}, []string{"executor-2"}, []string{"executor-0", "executor-1"})
 	executor := executorWithID(ctrl, "executor-1")
-	// Only a shard this host owns reaches the executor, which heartbeats on a miss.
-	executor.EXPECT().GetShardProcess(gomock.Any(), "12").Return(p, nil)
+	// Only a shard this host holds reaches the executor, which heartbeats on a miss.
+	executor.EXPECT().GetShardProcess(gomock.Any(), "12").Return(p, nil).Times(2)
 
 	client := newEchoClient(t, startEchoServer(t, &InboundMiddleware{Spectator: KeySpectator{spectator}, Executor: executor}))
 	echoWithShardKey(t, client, "user-1")
 	echoWithShardKey(t, client, "user-1")
+	echoWithShardKey(t, client, "user-1")
 
 	timeSource.Advance(time.Second)
-	assert.Equal(t, 1.0, p.GetShardReport().ShardLoad)
+	assert.Equal(t, 2.0, p.GetShardReport().ShardLoad)
 }
 
-// spectatorWithOwners has 16 shards and answers successive owner lookups of shardID with owners in order.
-func spectatorWithOwners(ctrl *gomock.Controller, shardID string, owners ...string) spectatorclient.Spectator {
+// spectatorWithReplicas has 16 shards and answers successive replica lookups of shardID with the replica sets in order.
+func spectatorWithReplicas(ctrl *gomock.Controller, shardID string, replicaSets ...[]string) spectatorclient.Spectator {
 	spectator := spectatorclient.NewMockSpectator(ctrl)
-	spectator.EXPECT().GetShardNum(gomock.Any()).Return(int64(16), nil).Times(len(owners))
-	lookups := make([]any, 0, len(owners))
-	for _, owner := range owners {
-		lookups = append(lookups, spectator.EXPECT().GetShardOwner(gomock.Any(), shardID).Return(&spectatorclient.ShardOwner{ExecutorID: owner}, nil))
+	spectator.EXPECT().GetShardNum(gomock.Any()).Return(int64(16), nil).Times(len(replicaSets))
+	lookups := make([]any, 0, len(replicaSets))
+	for _, executorIDs := range replicaSets {
+		replicas := make([]*spectatorclient.ShardOwner, 0, len(executorIDs))
+		for _, executorID := range executorIDs {
+			replicas = append(replicas, &spectatorclient.ShardOwner{ExecutorID: executorID})
+		}
+		lookups = append(lookups, spectator.EXPECT().GetShardReplicas(gomock.Any(), shardID).Return(replicas, nil))
 	}
 	gomock.InOrder(lookups...)
 	return spectator
