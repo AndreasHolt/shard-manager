@@ -47,6 +47,9 @@ type faultyClient struct {
 	mu     sync.Mutex
 	random *rand.Rand
 	policy FaultPolicy
+	// closed is set once the client waits for its late calls. Calls delayed after that are dropped,
+	// so no late call is added while the wait is in progress.
+	closed bool
 
 	// lateCalls tracks calls that reach the server after the executor stopped waiting for them.
 	lateCalls sync.WaitGroup
@@ -119,6 +122,11 @@ func (c *faultyClient) delayedHeartbeat(
 	case <-timer.C:
 		return c.client.Heartbeat(ctx, request, opts...)
 	case <-ctx.Done():
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.closed {
+			return nil, ctx.Err()
+		}
 		// The call is already on its way, so it still reaches the server, with a deadline of its own.
 		c.lateCalls.Go(func() {
 			time.Sleep(time.Until(arrival))
@@ -130,7 +138,11 @@ func (c *faultyClient) delayedHeartbeat(
 	}
 }
 
-// waitForLateCalls waits until every late call has reached the server or failed.
+// waitForLateCalls waits until every late call has reached the server or failed, and drops later ones.
 func (c *faultyClient) waitForLateCalls() {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+
 	c.lateCalls.Wait()
 }
