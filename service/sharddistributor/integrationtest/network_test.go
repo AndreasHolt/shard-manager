@@ -14,7 +14,7 @@ var flakyNetwork = testcluster.FaultPolicy{
 	DropRequest:  0.3,
 	DropResponse: 0.3,
 	Delay:        0.3,
-	MaxDelay:     2 * time.Second,
+	MaxDelay:     time.Second,
 }
 
 func TestShortNetworkCutMovesNoShards(t *testing.T) {
@@ -26,10 +26,10 @@ func TestShortNetworkCutMovesNoShards(t *testing.T) {
 
 	// Shorter than the heartbeat timeout, so the server keeps the executor's shards where they are.
 	cutExecutor.SetFaults(testcluster.FaultPolicy{DropRequest: 1})
-	time.Sleep(5 * time.Second)
+	cluster.Wait(t, 1500*time.Millisecond)
 	cutExecutor.SetFaults(testcluster.FaultPolicy{})
 	// Longer than one process period, so a move the server decided on would be committed.
-	time.Sleep(3 * time.Second)
+	cluster.Wait(t, 2500*time.Millisecond)
 
 	cluster.RequireNoShardMoves(t, since)
 	cluster.RequireShardsOnOwners(t)
@@ -44,7 +44,7 @@ func TestFlakyNetworkMovesNoShards(t *testing.T) {
 
 	firstExecutor.SetFaults(flakyNetwork)
 	secondExecutor.SetFaults(flakyNetwork)
-	time.Sleep(15 * time.Second)
+	cluster.Wait(t, 4500*time.Millisecond)
 	firstExecutor.SetFaults(testcluster.FaultPolicy{})
 	secondExecutor.SetFaults(testcluster.FaultPolicy{})
 

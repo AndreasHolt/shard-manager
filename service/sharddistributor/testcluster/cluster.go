@@ -31,7 +31,7 @@ const (
 
 	failedElectionCooldown = time.Second
 	// heartbeatTTL is how long the server waits for a heartbeat before it treats an executor as gone.
-	heartbeatTTL = 10 * time.Second
+	heartbeatTTL = 3 * time.Second
 
 	waitTimeout  = 30 * time.Second
 	pollInterval = 50 * time.Millisecond
@@ -215,6 +215,13 @@ func ownerByShard(revision invariant.Revision) map[string]string {
 		}
 	}
 	return owners
+}
+
+// Wait lets d pass on the cluster's clock while the cluster keeps running.
+func (c *Cluster) Wait(t *testing.T, d time.Duration) {
+	t.Helper()
+
+	time.Sleep(d)
 }
 
 // WaitFor polls check until it returns nil, and fails the test with its last error if that takes too long.
