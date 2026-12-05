@@ -164,8 +164,8 @@ func (w *etcdRevisionSource) Revisions() []invariant.Revision {
 	return revisions
 }
 
-// Sync waits until the watch has seen every revision committed so far, and returns any watch error.
-func (w *etcdRevisionSource) Sync(t *testing.T) error {
+// Sync waits until the watch has seen every revision committed so far, and fails the test if the watch has hit an error.
+func (w *etcdRevisionSource) Sync(t *testing.T) {
 	t.Helper()
 
 	resp, err := w.client.Get(context.Background(), w.keyPrefix, clientv3.WithPrefix(), clientv3.WithCountOnly())
@@ -184,8 +184,9 @@ func (w *etcdRevisionSource) Sync(t *testing.T) error {
 		return fmt.Errorf("assignment watch has seen revision %d, want %d", observed, target)
 	})
 
-	_, _, err = w.snapshot()
-	return err
+	if _, _, err := w.snapshot(); err != nil {
+		t.Errorf("record shard assignments: %v", err)
+	}
 }
 
 // snapshot returns the highest observed revision, the recorded revisions and any watch error.

@@ -137,9 +137,7 @@ func (c *Cluster) History() invariant.History {
 func (c *Cluster) checkInvariants(t *testing.T) {
 	t.Helper()
 
-	if err := c.revisions.Sync(t); err != nil {
-		t.Errorf("record shard assignments: %v", err)
-	}
+	c.revisions.Sync(t)
 	for _, violation := range invariant.Check(c.History(), invariant.Config{HandoverWindow: c.handoverWindow}) {
 		t.Errorf("invariant violated: %s", violation)
 	}

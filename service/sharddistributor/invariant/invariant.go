@@ -37,6 +37,7 @@ const (
 // Revision is the committed shard assignment of one namespace at one version of the store.
 type Revision struct {
 	// Revision identifies the store version. It is opaque, except that it increases with every commit.
+	// Recorded revisions need not be consecutive, since a source may record only the commits that change the assignment.
 	Revision int64
 	// Assignments maps an executor ID to the IDs of the shards assigned to it.
 	Assignments map[string][]string

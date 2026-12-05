@@ -27,6 +27,6 @@ type revisionSource interface {
 	// Revisions returns the assignments committed so far, in commit order.
 	Revisions() []invariant.Revision
 	// Sync blocks until every assignment committed before the call is in Revisions,
-	// and returns any error the source has hit.
-	Sync(t *testing.T) error
+	// and fails the test if the source has hit an error.
+	Sync(t *testing.T)
 }
