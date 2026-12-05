@@ -5,31 +5,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"slices"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"go.uber.org/fx"
-	"go.uber.org/fx/fxtest"
-	"go.uber.org/yarpc"
-	yarpcgrpc "go.uber.org/yarpc/transport/grpc"
 
 	sharddistributorv1 "github.com/cadence-workflow/shard-manager/.gen/proto/sharddistributor/v1"
 	"github.com/cadence-workflow/shard-manager/client/sharddistributor"
 	"github.com/cadence-workflow/shard-manager/client/sharddistributorexecutor"
 	clientgrpc "github.com/cadence-workflow/shard-manager/client/wrappers/grpc"
 	timeoutwrapper "github.com/cadence-workflow/shard-manager/client/wrappers/timeout"
-	"github.com/cadence-workflow/shard-manager/common/clock"
-	"github.com/cadence-workflow/shard-manager/common/dynamicconfig"
-	"github.com/cadence-workflow/shard-manager/common/log/testlogger"
-	"github.com/cadence-workflow/shard-manager/common/metrics"
 	"github.com/cadence-workflow/shard-manager/common/types"
 	"github.com/cadence-workflow/shard-manager/service/sharddistributor/config"
 	"github.com/cadence-workflow/shard-manager/service/sharddistributor/invariant"
-	"github.com/cadence-workflow/shard-manager/service/sharddistributor/sharddistributorfx"
 )
 
 const (
@@ -52,6 +42,8 @@ type Options struct {
 	ShardNum int64
 	// HandoverWindow is the longest a shard may run on more than one executor. Zero means the heartbeat TTL.
 	HandoverWindow time.Duration
+	// ServerCount is the number of shard distributor instances, which elect one leader. Zero means 1.
+	ServerCount int
 }
 
 // Cluster is a running shard distributor with one fixed namespace.
@@ -66,6 +58,8 @@ type Cluster struct {
 	handoverWindow time.Duration
 	shardLog       *shardLog
 	revisions      revisionSource
+	servers        []*server
+	leaders        *leaderTracker
 }
 
 // New starts a cluster that is stopped when the test ends.
@@ -82,6 +76,7 @@ func New(t *testing.T, options Options) *Cluster {
 	if handoverWindow == 0 {
 		handoverWindow = heartbeatTTL
 	}
+	serverCount := max(options.ServerCount, 1)
 
 	backend := newEtcdBackend(t, namespace)
 	shardDistribution := backend.config
@@ -90,28 +85,15 @@ func New(t *testing.T, options Options) *Cluster {
 	shardDistribution.Process.HeartbeatTTL = heartbeatTTL
 	shardDistribution.Election.FailedElectionCooldown = failedElectionCooldown
 
-	dispatcher := newDispatcher(t)
-	app := fxtest.New(t,
-		testlogger.Module(t),
-		fx.Supply(shardDistribution),
-		fx.Supply(fx.Annotate(serverHostname, fx.ResultTags(`name:"hostname"`))),
-		fx.Provide(
-			func() metrics.Client { return metrics.NewNoopMetricsClient() },
-			func() *dynamicconfig.Collection { return dynamicconfig.NewNopCollection() },
-			func() clock.TimeSource { return clock.NewRealTimeSource() },
-			func(lifecycle fx.Lifecycle) (*yarpc.Dispatcher, yarpc.ClientConfig) {
-				lifecycle.Append(fx.StartStopHook(dispatcher.Start, dispatcher.Stop))
-				return dispatcher, dispatcher
-			},
-		),
-		backend.module,
-		sharddistributorfx.Module,
-		fx.Invoke(registerProcedures),
-	)
-	app.RequireStart()
-	t.Cleanup(app.RequireStop)
+	leaders := newLeaderTracker()
+	servers := make([]*server, serverCount)
+	addresses := make([]string, serverCount)
+	for i := range servers {
+		servers[i] = startServer(t, i, shardDistribution, backend, leaders)
+		addresses[i] = servers[i].address
+	}
 
-	clientConfig := dispatcher.ClientConfig(serviceName)
+	clientConfig := startClientDispatcher(t, addresses).ClientConfig(serviceName)
 	apiYARPCClient := sharddistributorv1.NewShardDistributorAPIYARPCClient(clientConfig)
 	apiClient := clientgrpc.NewShardDistributorClient(apiYARPCClient)
 	executorAPIYARPCClient := sharddistributorv1.NewShardDistributorExecutorAPIYARPCClient(clientConfig)
@@ -124,8 +106,10 @@ func New(t *testing.T, options Options) *Cluster {
 		handoverWindow: handoverWindow,
 		shardLog:       &shardLog{},
 		revisions:      backend.revisions,
+		servers:        servers,
+		leaders:        leaders,
 	}
-	// Cleanups run in reverse order, so this runs after every executor has stopped and before the server stops.
+	// Cleanups run in reverse order, so this runs after every executor has stopped and before the servers stop.
 	t.Cleanup(func() { cluster.checkInvariants(t) })
 	return cluster
 }
@@ -217,34 +201,4 @@ func (c *Cluster) DrainHost(t *testing.T, hostname string) {
 	}
 	err := c.API.DrainHosts(context.Background(), request)
 	require.NoError(t, err)
-}
-
-// newDispatcher returns a dispatcher that serves gRPC on a free local port and calls itself.
-func newDispatcher(t *testing.T) *yarpc.Dispatcher {
-	t.Helper()
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-
-	transport := yarpcgrpc.NewTransport()
-	address := listener.Addr().String()
-	return yarpc.NewDispatcher(yarpc.Config{
-		Name:     serviceName,
-		Inbounds: yarpc.Inbounds{transport.NewInbound(listener)},
-		Outbounds: yarpc.Outbounds{
-			serviceName: {
-				Unary:  transport.NewSingleOutbound(address),
-				Stream: transport.NewSingleOutbound(address),
-			},
-		},
-	})
-}
-
-func registerProcedures(
-	dispatcher *yarpc.Dispatcher,
-	apiServer sharddistributorv1.ShardDistributorAPIYARPCServer,
-	executorServer sharddistributorv1.ShardDistributorExecutorAPIYARPCServer,
-) {
-	dispatcher.Register(sharddistributorv1.BuildShardDistributorAPIYARPCProcedures(apiServer))
-	dispatcher.Register(sharddistributorv1.BuildShardDistributorExecutorAPIYARPCProcedures(executorServer))
 }
