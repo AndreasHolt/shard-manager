@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,6 +45,9 @@ type Options struct {
 	HandoverWindow time.Duration
 	// ServerCount is the number of shard distributor instances, which elect one leader. Zero means 1.
 	ServerCount int
+	// Seed seeds every random choice the cluster makes, such as injected faults. Zero picks a seed.
+	// The seed is logged, so a failing run can be repeated with it.
+	Seed int64
 }
 
 // Cluster is a running shard distributor with one fixed namespace.
@@ -60,6 +64,8 @@ type Cluster struct {
 	revisions      revisionSource
 	servers        []*server
 	leaders        *leaderTracker
+	seed           int64
+	executorCount  atomic.Int64
 }
 
 // New starts a cluster that is stopped when the test ends.
@@ -77,6 +83,11 @@ func New(t *testing.T, options Options) *Cluster {
 		handoverWindow = heartbeatTTL
 	}
 	serverCount := max(options.ServerCount, 1)
+	seed := options.Seed
+	if seed == 0 {
+		seed = time.Now().UnixNano()
+	}
+	t.Logf("testcluster seed: %d", seed)
 
 	backend := newEtcdBackend(t, namespace)
 	shardDistribution := backend.config
@@ -108,6 +119,7 @@ func New(t *testing.T, options Options) *Cluster {
 		revisions:      backend.revisions,
 		servers:        servers,
 		leaders:        leaders,
+		seed:           seed,
 	}
 	// Cleanups run in reverse order, so this runs after every executor has stopped and before the servers stop.
 	t.Cleanup(func() { cluster.checkInvariants(t) })
@@ -150,6 +162,59 @@ func (c *Cluster) RequireShardsOnOwners(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// LatestRevision waits until every assignment committed so far is recorded, and returns the version of the latest one.
+// It returns 0 when the store has committed no assignment.
+func (c *Cluster) LatestRevision(t *testing.T) int64 {
+	t.Helper()
+
+	c.revisions.Sync(t)
+	revisions := c.revisions.Revisions()
+	if len(revisions) == 0 {
+		return 0
+	}
+	return revisions[len(revisions)-1].Revision
+}
+
+// RequireNoShardMoves fails the test if any assignment committed after the one at since,
+// up to every assignment committed so far, gives a shard a different owner than it had at since.
+func (c *Cluster) RequireNoShardMoves(t *testing.T, since int64) {
+	t.Helper()
+
+	c.revisions.Sync(t)
+	var baseline map[string]string
+	moved := make(map[string]bool)
+	for _, revision := range c.revisions.Revisions() {
+		owners := ownerByShard(revision)
+		if revision.Revision <= since {
+			baseline = owners
+			continue
+		}
+		for shardID, owner := range baseline {
+			if owners[shardID] != owner && !moved[shardID] {
+				moved[shardID] = true
+				t.Errorf("shard %q moved from executor %q to %q at revision %d", shardID, owner, owners[shardID], revision.Revision)
+			}
+		}
+	}
+	if baseline == nil {
+		t.Fatalf("the store committed no assignment at or before revision %d", since)
+	}
+	if moved := len(moved); moved > 0 {
+		t.Fatalf("%d shards moved after revision %d", moved, since)
+	}
+}
+
+// ownerByShard returns an owner of each shard in the revision.
+func ownerByShard(revision invariant.Revision) map[string]string {
+	owners := make(map[string]string)
+	for executorID, shardIDs := range revision.Assignments {
+		for _, shardID := range shardIDs {
+			owners[shardID] = executorID
+		}
+	}
+	return owners
 }
 
 // WaitFor polls check until it returns nil, and fails the test with its last error if that takes too long.

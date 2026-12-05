@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -24,16 +25,22 @@ const heartbeatInterval = 100 * time.Millisecond
 type Executor struct {
 	client executorclient.Executor[*recordingShardProcessor]
 	killed atomic.Bool
+	faults *faultyClient
 }
 
 // StartExecutor starts an executor on the given host that is stopped when the test ends.
 func (c *Cluster) StartExecutor(t *testing.T, hostname string) *Executor {
 	t.Helper()
 
+	// Each executor draws its faults from its own source, so the seed gives it the same faults
+	// however the calls of different executors interleave.
+	index := c.executorCount.Add(1) - 1
+	faults := newFaultyClient(c.ExecutorAPI, rand.New(rand.NewPCG(uint64(c.seed), uint64(index))))
+
 	// The client is set before it starts, so its processors always see it.
-	executor := &Executor{}
+	executor := &Executor{faults: faults}
 	params := executorclient.Params[*recordingShardProcessor]{
-		ExecutorClient:        c.ExecutorAPI,
+		ExecutorClient:        faults,
 		MetricsScope:          tally.NoopScope,
 		Logger:                testlogger.NewZap(t),
 		ShardProcessorFactory: recordingShardProcessorFactory{log: c.shardLog, executor: executor},
@@ -49,6 +56,8 @@ func (c *Cluster) StartExecutor(t *testing.T, hostname string) *Executor {
 	executor.client = client
 
 	client.Start(context.Background())
+	// Cleanups run in reverse order, so late calls are waited for after the executor has stopped.
+	t.Cleanup(faults.waitForLateCalls)
 	t.Cleanup(client.Stop)
 
 	return executor
@@ -62,6 +71,11 @@ func (e *Executor) Kill(t *testing.T) {
 	// A disabled executor neither heartbeats nor sends the draining heartbeat when it stops.
 	e.killed.Store(true)
 	e.client.Stop()
+}
+
+// SetFaults applies the policy to the executor's heartbeat calls until the next SetFaults. The zero policy heals it.
+func (e *Executor) SetFaults(policy FaultPolicy) {
+	e.faults.setPolicy(policy)
 }
 
 // ID returns the ID the executor heartbeats with.
