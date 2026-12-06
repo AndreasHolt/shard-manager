@@ -1467,15 +1467,7 @@ func TestCommitInBatches_GuardError(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockClient := etcdclient.NewMockClient(ctrl)
 
-	txn := &trackingTxn{
-		commitFn: func(numOps int) (*clientv3.TxnResponse, error) {
-			t.Fatal("should not reach commit")
-			return nil, nil
-		},
-	}
-	mockClient.EXPECT().Txn(gomock.Any()).Return(txn)
-
-	failingGuard := func(txn store.Txn) (store.Txn, error) {
+	failingGuard := func() ([]store.Condition, error) {
 		return nil, fmt.Errorf("guard failure")
 	}
 
@@ -1512,9 +1504,9 @@ func TestCommitInBatches_GuardAppliedPerBatch(t *testing.T) {
 	}
 
 	guardCalls := 0
-	countingGuard := func(txn store.Txn) (store.Txn, error) {
+	countingGuard := func() ([]store.Condition, error) {
 		guardCalls++
-		return txn, nil
+		return nil, nil
 	}
 
 	s := &executorStoreImpl{

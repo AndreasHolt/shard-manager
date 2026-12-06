@@ -30,20 +30,17 @@ var (
 	ErrExecutorNotRunning = fmt.Errorf("executor not running")
 )
 
-// Txn represents a generic, backend-agnostic transaction.
-// It is used as a vehicle for the GuardFunc to operate on.
-type Txn interface{}
+// Condition is a backend-specific precondition that the store checks atomically with the write it
+// guards, such as a compare in an etcd transaction. A store accepts only its own backend's conditions.
+type Condition any
 
-// GuardFunc is a function that applies a transactional precondition.
-// It takes a generic transaction, applies a backend-specific guard,
-// and returns the modified transaction.
-type GuardFunc func(Txn) (Txn, error)
+// GuardFunc returns the conditions a guarded write must meet.
+type GuardFunc func() ([]Condition, error)
 
-// NopGuard is a no-op guard that can be used when no transactional
-// check is required. It simply returns the transaction as-is.
+// NopGuard is a guard without conditions, for writes that need no transactional check.
 func NopGuard() GuardFunc {
-	return func(txn Txn) (Txn, error) {
-		return txn, nil
+	return func() ([]Condition, error) {
+		return nil, nil
 	}
 }
 

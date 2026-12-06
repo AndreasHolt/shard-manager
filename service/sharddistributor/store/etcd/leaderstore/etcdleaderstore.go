@@ -163,18 +163,13 @@ func (e *election) Resign(ctx context.Context) error {
 }
 
 func (e *election) Guard() store.GuardFunc {
-	return func(txn store.Txn) (store.Txn, error) {
+	return func() ([]store.Condition, error) {
 		// Without a term the compare would match the missing key's zero create revision.
 		if e.rev == 0 {
 			return nil, errors.New("guard used without a leadership term")
 		}
-		// The guard receives the generic Txn and asserts it to the concrete type it expects.
-		etcdTxn, ok := txn.(clientv3.Txn)
-		if !ok {
-			return nil, fmt.Errorf("invalid transaction type for etcd guard: expected clientv3.Txn, got %T", txn)
-		}
 		// Every term writes a new key, so this fails once our term has ended.
-		return etcdTxn.If(clientv3.Compare(clientv3.CreateRevision(e.key(e.leaseID)), "=", e.rev)), nil
+		return []store.Condition{clientv3.Compare(clientv3.CreateRevision(e.key(e.leaseID)), "=", e.rev)}, nil
 	}
 }
 
