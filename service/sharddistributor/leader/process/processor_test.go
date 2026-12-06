@@ -1644,3 +1644,59 @@ func TestRunTerm_RebalancesOnStateChange(t *testing.T) {
 		})
 	}
 }
+
+// A rebalance whose write lost to a newer assignment runs again without waiting for a state change.
+func TestRunTerm_RebalancesAgainAfterAssignmentChanged(t *testing.T) {
+	tests := []struct {
+		name      string
+		assignErr error
+		// conflicts is how many rebalances in a row fail with assignErr.
+		conflicts   int
+		wantReReads int
+	}{
+		{name: "assignment changed twice", assignErr: store.ErrAssignmentChanged, conflicts: 2, wantReReads: 2},
+		{name: "leadership lost", assignErr: store.ErrVersionConflict, conflicts: 1, wantReReads: 0},
+		{name: "other error", assignErr: errors.New("store is down"), conflicts: 1, wantReReads: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mocks := setupProcessorTest(t)
+			processor := mocks.factory.CreateProcessor(mocks.cfg, mocks.store, mocks.election).(*namespaceProcessor)
+
+			// No state change arrives, and the closed channel ends the term once the loop reads it.
+			updateChan := make(chan int64)
+			close(updateChan)
+			withExecutor := &store.NamespaceState{
+				Executors: map[string]store.HeartbeatState{"exec-1": {Status: types.ExecutorStatusACTIVE, LastHeartbeat: mocks.timeSource.Now()}},
+			}
+			calls := []any{mocks.store.EXPECT().SubscribeToExecutorStatusChanges(gomock.Any(), mocks.cfg.Name).Return(updateChan, nil)}
+			for range tt.conflicts {
+				calls = append(calls,
+					mocks.store.EXPECT().GetState(gomock.Any(), mocks.cfg.Name).Return(withExecutor, nil),
+					mocks.store.EXPECT().AssignShards(gomock.Any(), mocks.cfg.Name, gomock.Any(), gomock.Any()).Return(int64(0), tt.assignErr),
+				)
+			}
+			if tt.wantReReads == tt.conflicts {
+				// The last read finds nothing to assign, so the rebalance after the conflicts writes nothing.
+				calls = append(calls, mocks.store.EXPECT().GetState(gomock.Any(), mocks.cfg.Name).Return(&store.NamespaceState{}, nil))
+			}
+			gomock.InOrder(calls...)
+			mocks.election.EXPECT().Guard().Return(store.NopGuard()).Times(tt.conflicts)
+
+			done := make(chan struct{})
+			go func() {
+				processor.runTerm(context.Background())
+				close(done)
+			}()
+			for range tt.wantReReads {
+				mocks.timeSource.BlockUntil(1)
+				mocks.timeSource.Advance(processor.cfg.RebalanceCooldown)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("runTerm did not end")
+			}
+		})
+	}
+}
