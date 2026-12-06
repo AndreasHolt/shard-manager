@@ -31,6 +31,7 @@ func run() error {
 	cooldown := flag.Duration("cooldown", time.Minute, "per-shard cooldown")
 	budget := flag.Float64("move-budget", 0.01, "moves per pass as a proportion of shards")
 	balanceBound := flag.Float64("balance-bound", 1.15, "rebalancer: executor load above this multiple of the mean is penalised")
+	moveWeight := flag.Float64("move-weight", 0.01, "rebalancer: weight of the minimize-movement goal relative to balance")
 	flag.Parse()
 
 	if *csvPath == "" {
@@ -58,7 +59,7 @@ func run() error {
 	case "greedy":
 		s = greedyStrategy{cfg: cfg}
 	case "rebalancer":
-		rs, err := newRebalancerStrategy(cfg, *python, *solverScript, *balanceBound)
+		rs, err := newRebalancerStrategy(cfg, *python, *solverScript, *balanceBound, *moveWeight)
 		if err != nil {
 			return err
 		}

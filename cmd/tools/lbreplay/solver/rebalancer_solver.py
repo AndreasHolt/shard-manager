@@ -43,7 +43,7 @@ def solve(req):
     )
     solver.add_goal(
         {"minimizeMovementSpec": {"name": "few_moves", "scope": "executor", "dimension": "moves"}},
-        weight=0.01,
+        weight=req.get("move_weight", 0.01),
     )
     solver.add_solver(
         {

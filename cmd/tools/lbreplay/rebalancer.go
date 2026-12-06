@@ -22,6 +22,7 @@ type solveRequest struct {
 	Frozen       []string            `json:"frozen"`
 	MoveBudget   int                 `json:"move_budget"`
 	BalanceBound float64             `json:"balance_upper_bound"`
+	MoveWeight   float64             `json:"move_weight"`
 	SolveTimeSec int                 `json:"solve_time_sec"`
 }
 
@@ -35,12 +36,13 @@ type solveResponse struct {
 type rebalancerStrategy struct {
 	cfg          config.LoadBalancingGreedyConfig
 	balanceBound float64
+	moveWeight   float64
 	cmd          *exec.Cmd
 	stdin        io.WriteCloser
 	stdout       *bufio.Reader
 }
 
-func newRebalancerStrategy(cfg config.LoadBalancingGreedyConfig, python, script string, balanceBound float64) (*rebalancerStrategy, error) {
+func newRebalancerStrategy(cfg config.LoadBalancingGreedyConfig, python, script string, balanceBound, moveWeight float64) (*rebalancerStrategy, error) {
 	cmd := exec.Command(python, "-I", script)
 	cmd.Stderr = os.Stderr
 	stdin, err := cmd.StdinPipe()
@@ -57,6 +59,7 @@ func newRebalancerStrategy(cfg config.LoadBalancingGreedyConfig, python, script 
 	return &rebalancerStrategy{
 		cfg:          cfg,
 		balanceBound: balanceBound,
+		moveWeight:   moveWeight,
 		cmd:          cmd,
 		stdin:        stdin,
 		stdout:       bufio.NewReaderSize(stdout, 1<<20),
@@ -76,6 +79,7 @@ func (r *rebalancerStrategy) Plan(state *store.NamespaceState, assignments map[s
 		Loads:        make(map[string]float64, totalShards),
 		MoveBudget:   int(math.Ceil(r.cfg.MoveBudgetProportion(replayNamespace) * float64(totalShards))),
 		BalanceBound: r.balanceBound,
+		MoveWeight:   r.moveWeight,
 		SolveTimeSec: 1,
 	}
 	for _, shards := range assignments {
