@@ -50,9 +50,9 @@ func (c *meteredStore) AssignRanges(ctx context.Context, namespace string, reque
 	return
 }
 
-func (c *meteredStore) AssignShards(ctx context.Context, namespace string, request _sourceStore.AssignShardsRequest, guard _sourceStore.GuardFunc) (err error) {
+func (c *meteredStore) AssignShards(ctx context.Context, namespace string, request _sourceStore.AssignShardsRequest, guard _sourceStore.GuardFunc) (o1 _sourceStore.OwnershipVersion, err error) {
 	op := func() error {
-		err = c.wrapped.AssignShards(ctx, namespace, request, guard)
+		o1, err = c.wrapped.AssignShards(ctx, namespace, request, guard)
 		return err
 	}
 

@@ -409,8 +409,9 @@ func (p *namespaceProcessor) rebalanceShardsImpl(ctx context.Context, namespaceC
 	assignShardsRequest := store.AssignShardsRequest{
 		ShardAssignments:  changedAssignments,
 		ExecutorsToDelete: slices.Collect(maps.Keys(staleExecutors)),
+		ExpectedVersion:   namespaceState.OwnershipVersion,
 	}
-	err = p.shardStore.AssignShards(ctx, p.namespaceCfg.Name, assignShardsRequest, p.election.Guard())
+	_, err = p.shardStore.AssignShards(ctx, p.namespaceCfg.Name, assignShardsRequest, p.election.Guard())
 	if err != nil {
 		return fmt.Errorf("assign shards: %w", err)
 	}

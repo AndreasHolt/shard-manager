@@ -22,6 +22,10 @@ var (
 	// ErrVersionConflict is an error that is returned if during operations some precondition failed.
 	ErrVersionConflict = fmt.Errorf("version conflict")
 
+	// ErrOwnershipChanged is returned by AssignShards when the stored shard ownership is no longer at
+	// the request's ExpectedVersion.
+	ErrOwnershipChanged = fmt.Errorf("%w: shard ownership changed", ErrVersionConflict)
+
 	// ErrTooManyAssignmentChanges is returned by AssignShards for a request that writes and deletes
 	// more executors than MaxAssignShardsExecutors allows.
 	ErrTooManyAssignmentChanges = fmt.Errorf("too many assignment changes")
@@ -44,6 +48,11 @@ func NopGuard() GuardFunc {
 	}
 }
 
+// OwnershipVersion identifies the stored shard ownership, which is every executor's assigned shards
+// and which executors exist, as of a read. Only equality is meaningful, and only to the store that
+// returned it. Zero means no ownership has been written.
+type OwnershipVersion int64
+
 // AssignShardsRequest is a request to assign shards to executors, and remove unused shards.
 type AssignShardsRequest struct {
 	// ShardAssignments holds the new assigned state of every executor whose assignment changes.
@@ -51,6 +60,9 @@ type AssignShardsRequest struct {
 	ShardAssignments map[string]AssignedState
 	// ExecutorsToDelete are deleted with everything stored for them.
 	ExecutorsToDelete []string
+	// ExpectedVersion is the ownership version the request was computed from. The request applies
+	// only if the stored ownership is still at this version.
+	ExpectedVersion OwnershipVersion
 }
 
 type Store interface {
@@ -67,9 +79,12 @@ type Store interface {
 
 	// AssignShards assigns multiple shards to executors within a namespace and
 	// deletes specified executors.
-	// The operation is atomic and guarded by the provided GuardFunc.
-	// It returns ErrTooManyAssignmentChanges for a request with more executors than MaxAssignShardsExecutors.
-	AssignShards(ctx context.Context, namespace string, request AssignShardsRequest, guard GuardFunc) error
+	// The operation is atomic and guarded by the provided GuardFunc and by the request's ExpectedVersion.
+	// It returns the ownership version the write produced, which a write that follows from this one
+	// expects. A request that changes nothing returns ExpectedVersion without checking it.
+	// It returns ErrOwnershipChanged if the stored ownership moved past ExpectedVersion, and
+	// ErrTooManyAssignmentChanges for a request with more executors than MaxAssignShardsExecutors.
+	AssignShards(ctx context.Context, namespace string, request AssignShardsRequest, guard GuardFunc) (OwnershipVersion, error)
 
 	// RecordShardStatisticsBatch records complete statistics maps for multiple
 	// executors.

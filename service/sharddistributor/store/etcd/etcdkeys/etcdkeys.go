@@ -92,6 +92,18 @@ func BuildAssignmentVersionKey(prefix, namespace string) string {
 	return fmt.Sprintf("%s/%s/%s", prefix, AssignmentVersionsDir, namespace)
 }
 
+// OwnershipVersionsDir holds the ownership version keys, beside AssignmentVersionsDir.
+const OwnershipVersionsDir = "_ownership_versions"
+
+// BuildOwnershipVersionKey constructs the etcd key touched by every write that changes which
+// executor owns which shard: assigned states, executor deletes and namespace resets. Its mod
+// revision versions shard ownership, so a leader write can be made conditional on it. Heartbeats
+// and drains do not touch it.
+// Result: <prefix>/_ownership_versions/<namespace>
+func BuildOwnershipVersionKey(prefix, namespace string) string {
+	return fmt.Sprintf("%s/%s/%s", prefix, OwnershipVersionsDir, namespace)
+}
+
 // BuildDrainedShardsPrefix constructs the etcd key prefix for drained shards within a given namespace.
 // Drained shards live in their own keyspace, a sibling of executors/, so draining and undraining a
 // shard is a single atomic put or delete.
