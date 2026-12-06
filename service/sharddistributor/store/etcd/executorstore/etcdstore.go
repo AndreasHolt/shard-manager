@@ -579,16 +579,30 @@ func (s *executorStoreImpl) commitInBatches(ctx context.Context, ops []clientv3.
 
 // commitTxn commits ops in one guarded transaction. The caller checks whether the guard held.
 func (s *executorStoreImpl) commitTxn(ctx context.Context, ops []clientv3.Op, guard store.GuardFunc) (*clientv3.TxnResponse, error) {
-	guardedTxn, err := guard(s.client.Txn(ctx))
+	txn, err := s.guardedTxn(ctx, guard)
+	if err != nil {
+		return nil, err
+	}
+	return txn.Then(ops...).Commit()
+}
+
+// guardedTxn starts a transaction conditioned on the guard's conditions and on cmps together,
+// because an etcd transaction takes a single If.
+func (s *executorStoreImpl) guardedTxn(ctx context.Context, guard store.GuardFunc, cmps ...clientv3.Cmp) (clientv3.Txn, error) {
+	conditions, err := guard()
 	if err != nil {
 		return nil, fmt.Errorf("apply transaction guard: %w", err)
 	}
-	etcdGuardedTxn, ok := guardedTxn.(clientv3.Txn)
-	if !ok {
-		return nil, fmt.Errorf("guard function returned invalid transaction type")
+	allCmps := make([]clientv3.Cmp, 0, len(conditions)+len(cmps))
+	for _, condition := range conditions {
+		cmp, ok := condition.(clientv3.Cmp)
+		if !ok {
+			return nil, fmt.Errorf("apply transaction guard: condition of type %T is not an etcd compare", condition)
+		}
+		allCmps = append(allCmps, cmp)
 	}
-
-	return etcdGuardedTxn.Then(ops...).Commit()
+	allCmps = append(allCmps, cmps...)
+	return s.client.Txn(ctx).If(allCmps...), nil
 }
 
 // deletedIDs returns the IDs whose delete ops actually removed a key.
