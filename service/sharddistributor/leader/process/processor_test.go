@@ -1641,3 +1641,50 @@ func TestRunTerm_RebalancesOnStateChange(t *testing.T) {
 		})
 	}
 }
+
+// A rebalance whose write lost to another ownership change runs again from a fresh read, without
+// waiting for a state change. Other failures wait for one.
+func TestRunTerm_RebalancesAgainAfterOwnershipChanged(t *testing.T) {
+	tests := []struct {
+		name          string
+		assignErr     error
+		wantGetStates int
+	}{
+		{name: "ownership changed", assignErr: store.ErrOwnershipChanged, wantGetStates: 2},
+		{name: "leadership lost", assignErr: store.ErrVersionConflict, wantGetStates: 1},
+		{name: "other error", assignErr: errors.New("store is down"), wantGetStates: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mocks := setupProcessorTest(t)
+			processor := mocks.factory.CreateProcessor(mocks.cfg, mocks.store, mocks.election).(*namespaceProcessor)
+
+			// No state change arrives, and the closed channel ends the term once the loop reads it.
+			updateChan := make(chan int64)
+			close(updateChan)
+			now := mocks.timeSource.Now()
+			withExecutor := &store.NamespaceState{
+				Executors: map[string]store.HeartbeatState{"exec-1": {Status: types.ExecutorStatusACTIVE, LastHeartbeat: now}},
+			}
+			gomock.InOrder(
+				mocks.store.EXPECT().SubscribeToExecutorStatusChanges(gomock.Any(), mocks.cfg.Name).Return(updateChan, nil),
+				mocks.store.EXPECT().GetState(gomock.Any(), mocks.cfg.Name).Return(withExecutor, nil),
+				mocks.store.EXPECT().AssignShards(gomock.Any(), mocks.cfg.Name, gomock.Any(), gomock.Any()).Return(store.OwnershipVersion(0), tt.assignErr),
+				// The second read finds nothing to assign, so the rebalance writes nothing.
+				mocks.store.EXPECT().GetState(gomock.Any(), mocks.cfg.Name).Return(&store.NamespaceState{}, nil).Times(tt.wantGetStates-1),
+			)
+			mocks.election.EXPECT().Guard().Return(store.NopGuard())
+
+			done := make(chan struct{})
+			go func() {
+				processor.runTerm(context.Background())
+				close(done)
+			}()
+			for range tt.wantGetStates - 1 {
+				mocks.timeSource.BlockUntil(1)
+				mocks.timeSource.Advance(processor.cfg.RebalanceCooldown)
+			}
+			<-done
+		})
+	}
+}
