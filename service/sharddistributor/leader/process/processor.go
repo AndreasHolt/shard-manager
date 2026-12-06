@@ -407,10 +407,11 @@ func (p *namespaceProcessor) rebalanceShardsImpl(ctx context.Context, namespaceC
 	p.logger.Info("Applying new shard distribution.")
 
 	assignShardsRequest := store.AssignShardsRequest{
-		ShardAssignments:  changedAssignments,
-		ExecutorsToDelete: slices.Collect(maps.Keys(staleExecutors)),
+		ShardAssignments:           changedAssignments,
+		ExecutorsToDelete:          slices.Collect(maps.Keys(staleExecutors)),
+		ExpectedAssignmentRevision: namespaceState.AssignmentRevision,
 	}
-	err = p.shardStore.AssignShards(ctx, p.namespaceCfg.Name, assignShardsRequest, p.election.Guard())
+	_, err = p.shardStore.AssignShards(ctx, p.namespaceCfg.Name, assignShardsRequest, p.election.Guard())
 	if err != nil {
 		return fmt.Errorf("assign shards: %w", err)
 	}

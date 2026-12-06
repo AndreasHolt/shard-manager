@@ -212,6 +212,7 @@ func (s *executorStoreImpl) GetState(ctx context.Context, namespace string) (*st
 		clientv3.OpGet(etcdkeys.BuildExecutorsPrefix(s.prefix, namespace), clientv3.WithPrefix()),
 		clientv3.OpGet(etcdkeys.BuildDrainedShardsPrefix(s.prefix, namespace), clientv3.WithPrefix()),
 		clientv3.OpGet(etcdkeys.BuildDrainedHostsPrefix(s.prefix, namespace), clientv3.WithPrefix()),
+		clientv3.OpGet(etcdkeys.BuildAssignmentVersionKey(s.prefix, namespace)),
 	)
 	roundTripStart := s.timeSource.Now()
 	txnResp, err := txn.Commit()
@@ -219,8 +220,8 @@ func (s *executorStoreImpl) GetState(ctx context.Context, namespace string) (*st
 	if err != nil {
 		return nil, fmt.Errorf("get namespace state: %w", err)
 	}
-	if len(txnResp.Responses) != 3 {
-		return nil, fmt.Errorf("get namespace state: expected 3 responses, got %d", len(txnResp.Responses))
+	if len(txnResp.Responses) != 4 {
+		return nil, fmt.Errorf("get namespace state: expected 4 responses, got %d", len(txnResp.Responses))
 	}
 
 	parseStart := s.timeSource.Now()
@@ -245,10 +246,11 @@ func (s *executorStoreImpl) GetState(ctx context.Context, namespace string) (*st
 
 	return &store.NamespaceState{
 		AssignmentState: store.AssignmentState{
-			ExecutorMetadata: executorMetadata,
-			ShardAssignments: assignedStates,
-			DrainedShards:    s.parseDrainedShardKVs(namespace, txnResp.Responses[1].GetResponseRange().Kvs),
-			Revision:         txnResp.Header.Revision,
+			ExecutorMetadata:   executorMetadata,
+			ShardAssignments:   assignedStates,
+			DrainedShards:      s.parseDrainedShardKVs(namespace, txnResp.Responses[1].GetResponseRange().Kvs),
+			Revision:           txnResp.Header.Revision,
+			AssignmentRevision: modRevision(txnResp.Responses[3].GetResponseRange().Kvs),
 		},
 		Executors:    heartbeatStates,
 		ShardStats:   shardStats,
@@ -295,19 +297,13 @@ func (s *executorStoreImpl) GetAssignmentState(ctx context.Context, namespace st
 		return nil, err
 	}
 
-	// The version key is missing until the first write.
-	var assignmentRevision int64
-	if kvs := txnResp.Responses[2].GetResponseRange().Kvs; len(kvs) > 0 {
-		assignmentRevision = kvs[0].ModRevision
-	}
-
 	return &store.AssignmentState{
 		ExecutorMetadata:   metadata,
 		ShardAssignments:   assignments,
 		DrainedShards:      s.parseDrainedShardKVs(namespace, txnResp.Responses[1].GetResponseRange().Kvs),
 		Ranges:             s.parseRangeKVs(namespace, txnResp.Responses[3].GetResponseRange().Kvs),
 		Revision:           txnResp.Header.Revision,
-		AssignmentRevision: assignmentRevision,
+		AssignmentRevision: modRevision(txnResp.Responses[2].GetResponseRange().Kvs),
 	}, nil
 }
 
@@ -492,10 +488,10 @@ func (s *executorStoreImpl) MaxAssignShardsExecutors() int {
 	return s.cfg.MaxEtcdTxnOps() - guardOpOverhead - 1
 }
 
-func (s *executorStoreImpl) AssignShards(ctx context.Context, namespace string, request store.AssignShardsRequest, guard store.GuardFunc) error {
+func (s *executorStoreImpl) AssignShards(ctx context.Context, namespace string, request store.AssignShardsRequest, guard store.GuardFunc) (int64, error) {
 	numExecutors := len(request.ExecutorsToDelete) + len(request.ShardAssignments)
 	if maxExecutors := s.MaxAssignShardsExecutors(); numExecutors > maxExecutors {
-		return fmt.Errorf("%w: %d executors, at most %d", store.ErrTooManyAssignmentChanges, numExecutors, maxExecutors)
+		return 0, fmt.Errorf("%w: %d executors, at most %d", store.ErrTooManyAssignmentChanges, numExecutors, maxExecutors)
 	}
 
 	ops := make([]clientv3.Op, 0, numExecutors+1)
@@ -509,24 +505,43 @@ func (s *executorStoreImpl) AssignShards(ctx context.Context, namespace string, 
 	for executorID, assignedState := range request.ShardAssignments {
 		encodedState, err := encoder.EncodeAssignedState(&assignedState)
 		if err != nil {
-			return fmt.Errorf("encode assigned shards for executor %s: %w", executorID, err)
+			return 0, fmt.Errorf("encode assigned shards for executor %s: %w", executorID, err)
 		}
 		assignedStateKey := etcdkeys.BuildExecutorKey(s.prefix, namespace, executorID, etcdkeys.ExecutorAssignedStateKey)
 		ops = append(ops, clientv3.OpPut(assignedStateKey, string(encodedState)))
 	}
 
 	if len(ops) == 0 {
-		return nil
+		return request.ExpectedAssignmentRevision, nil
 	}
 	ops = append(ops, s.touchAssignmentVersion(namespace))
-	txnResp, err := s.commitTxn(ctx, ops, guard)
+
+	// A request planned from an older assignment, such as a late write of the same leader, could
+	// leave a shard with two owners.
+	versionKey := etcdkeys.BuildAssignmentVersionKey(s.prefix, namespace)
+	txn, err := s.guardedTxn(ctx, guard, clientv3.Compare(clientv3.ModRevision(versionKey), "=", request.ExpectedAssignmentRevision))
 	if err != nil {
-		return fmt.Errorf("commit shard assignments transaction: %w", err)
+		return 0, fmt.Errorf("commit shard assignments transaction: %w", err)
+	}
+	txnResp, err := txn.Then(ops...).Else(clientv3.OpGet(versionKey)).Commit()
+	if err != nil {
+		return 0, fmt.Errorf("commit shard assignments transaction: %w", err)
 	}
 	if !txnResp.Succeeded {
-		return fmt.Errorf("%w: transaction failed, leadership may have changed", store.ErrVersionConflict)
+		if stored := modRevision(txnResp.Responses[0].GetResponseRange().Kvs); stored != request.ExpectedAssignmentRevision {
+			return 0, fmt.Errorf("%w: expected revision %d, stored %d", store.ErrAssignmentChanged, request.ExpectedAssignmentRevision, stored)
+		}
+		return 0, fmt.Errorf("%w: transaction failed, leadership may have changed", store.ErrVersionConflict)
 	}
-	return nil
+	return txnResp.Header.Revision, nil
+}
+
+// modRevision returns the mod revision of a single-key read, or 0 for a missing key.
+func modRevision(kvs []*mvccpb.KeyValue) int64 {
+	if len(kvs) == 0 {
+		return 0
+	}
+	return kvs[0].ModRevision
 }
 
 // touchAssignmentVersion moves the assignment version when committed with a change spectators can see.
