@@ -13,33 +13,28 @@ import (
 
 	"github.com/cadence-workflow/shard-manager/common/clock"
 	"github.com/cadence-workflow/shard-manager/common/log/testlogger"
-	"github.com/cadence-workflow/shard-manager/common/types"
 	"github.com/cadence-workflow/shard-manager/service/sharddistributor/client/clientcommon"
 	"github.com/cadence-workflow/shard-manager/service/sharddistributor/client/executorclient"
 )
 
 const heartbeatInterval = 100 * time.Millisecond
 
-// Executor is a real executor client whose shards do no work.
+// Executor is a real executor client whose shards do no work, and whose shard starts and stops the cluster records.
 type Executor struct {
-	client executorclient.Executor[*idleShardProcessor]
+	client executorclient.Executor[*recordingShardProcessor]
 }
-
-type idleShardProcessor struct{}
-
-var _ executorclient.ShardProcessor = (*idleShardProcessor)(nil)
-
-type idleShardProcessorFactory struct{}
 
 // StartExecutor starts an executor on the given host that is stopped when the test ends.
 func (c *Cluster) StartExecutor(t *testing.T, hostname string) *Executor {
 	t.Helper()
 
-	params := executorclient.Params[*idleShardProcessor]{
+	// The client is set before it starts, so its processors always see it.
+	executor := &Executor{}
+	params := executorclient.Params[*recordingShardProcessor]{
 		ExecutorClient:        c.ExecutorAPI,
 		MetricsScope:          tally.NoopScope,
 		Logger:                testlogger.NewZap(t),
-		ShardProcessorFactory: idleShardProcessorFactory{},
+		ShardProcessorFactory: recordingShardProcessorFactory{log: c.shardLog, executor: executor},
 		Config: clientcommon.Config{
 			Namespaces: []clientcommon.NamespaceConfig{{Namespace: c.Namespace, HeartBeatInterval: heartbeatInterval}},
 		},
@@ -49,11 +44,12 @@ func (c *Cluster) StartExecutor(t *testing.T, hostname string) *Executor {
 	}
 	client, err := executorclient.NewExecutorWithNamespace(params, c.Namespace)
 	require.NoError(t, err)
+	executor.client = client
 
 	client.Start(context.Background())
 	t.Cleanup(client.Stop)
 
-	return &Executor{client: client}
+	return executor
 }
 
 // ID returns the ID the executor heartbeats with.
@@ -74,18 +70,4 @@ func (e *Executor) WaitForShardCount(t *testing.T, shardCount int) {
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
 		assert.Len(collect, e.RunningShards(), shardCount, "shards running on executor %s", e.ID())
 	}, waitTimeout, pollInterval)
-}
-
-func (p *idleShardProcessor) Start(context.Context) error { return nil }
-
-func (p *idleShardProcessor) Stop() {}
-
-func (p *idleShardProcessor) GetShardReport() executorclient.ShardReport {
-	return executorclient.ShardReport{Status: types.ShardStatusREADY}
-}
-
-func (p *idleShardProcessor) SetShardStatus(types.ShardStatus) {}
-
-func (idleShardProcessorFactory) NewShardProcessor(string) (*idleShardProcessor, error) {
-	return &idleShardProcessor{}, nil
 }
