@@ -279,6 +279,7 @@ const (
 	ShardDistributorAssignLoopAttempts
 	ShardDistributorAssignLoopSuccess
 	ShardDistributorAssignLoopFail
+	ShardDistributorAssignLoopOwnershipConflicts
 
 	ShardDistributorActiveShards
 	ShardDistributorTotalExecutors
@@ -359,6 +360,7 @@ var MetricDefs = map[ServiceIdx]map[MetricIdx]metricDefinition{
 		ShardDistributorAssignLoopAttempts:              {metricName: "shard_distrubutor_shard_assign_attempt", metricType: Counter},
 		ShardDistributorAssignLoopSuccess:               {metricName: "shard_distrubutor_shard_assign_success", metricType: Counter},
 		ShardDistributorAssignLoopFail:                  {metricName: "shard_distrubutor_shard_assign_fail", metricType: Counter},
+		ShardDistributorAssignLoopOwnershipConflicts:    {metricName: "shard_distributor_shard_assign_ownership_conflicts", metricType: Counter},
 
 		ShardDistributorActiveShards:               {metricName: "shard_distributor_active_shards", metricType: Gauge},
 		ShardDistributorTotalExecutors:             {metricName: "shard_distributor_total_executors", metricType: Gauge},

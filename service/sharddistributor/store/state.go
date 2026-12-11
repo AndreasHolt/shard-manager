@@ -102,6 +102,10 @@ type NamespaceState struct {
 	// A drained host's executors are not eligible for assignment until
 	// the host is explicitly undrained
 	DrainedHosts map[string]DrainedHost
+
+	// OwnershipVersion is the version of the shard ownership in this state. A write computed from
+	// this state passes it to AssignShards, so the write cannot land on a newer ownership.
+	OwnershipVersion OwnershipVersion
 }
 
 // AssignmentState is who owns which shards in a namespace, which shards are

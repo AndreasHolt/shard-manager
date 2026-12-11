@@ -164,15 +164,18 @@ func (p *namespaceProcessor) Terminate(ctx context.Context) error {
 }
 
 // runTerm rebalances and cleans up shard stats once, then rebalances on executor changes until the term ends.
-// A failed rebalance is not retried, the next term starts with a fresh one.
+// A rebalance whose write found the shard ownership changed since its read runs again after the cooldown,
+// from a fresh read. Other failed rebalances wait for the next change or term.
 func (p *namespaceProcessor) runTerm(ctx context.Context) {
 	// Subscribing before the initial rebalance so we don't miss any changes.
 	updateChan, subscribeErr := p.shardStore.SubscribeToExecutorStatusChanges(ctx, p.namespaceCfg.Name)
 
 	// Perform an initial rebalance on startup, even without a subscription.
-	if err := p.rebalanceShards(ctx); err != nil {
+	err := p.rebalanceShards(ctx)
+	if err != nil {
 		p.logRebalanceError("initial rebalance failed", "initial rebalance version conflict", err)
 	}
+	rebalanceAgain := errors.Is(err, store.ErrOwnershipChanged)
 	// Changes that arrived during the initial rebalance are queued, so they wait for the cooldown too.
 	nextRebalanceAllowedAt := p.timeSource.Now().Add(p.cfg.RebalanceCooldown)
 
@@ -184,8 +187,17 @@ func (p *namespaceProcessor) runTerm(ctx context.Context) {
 	// Once per term, after the initial rebalance so it never delays it.
 	p.cleanupShardStats(ctx)
 
-	// The channel closes when the term ends or the watch fails.
-	for range updateChan {
+	for {
+		if rebalanceAgain {
+			p.logger.Info("Rebalancing again, the shard ownership changed during the last rebalance")
+		} else {
+			// The channel closes when the term ends or the watch fails.
+			if _, ok := <-updateChan; !ok {
+				break
+			}
+			p.logger.Info("Rebalancing triggered by state change")
+		}
+
 		// If an update comes in before the cooldown has expired,
 		// we wait until the cooldown has passed since the last rebalance before processing it.
 		// This ensures that we don't rebalance too frequently in response to a flurry of updates
@@ -199,10 +211,11 @@ func (p *namespaceProcessor) runTerm(ctx context.Context) {
 			return
 		}
 
-		p.logger.Info("Rebalancing triggered by state change")
-		if err := p.rebalanceShards(ctx); err != nil {
+		err := p.rebalanceShards(ctx)
+		if err != nil {
 			p.logRebalanceError("rebalance failed", "rebalance version conflict", err)
 		}
+		rebalanceAgain = errors.Is(err, store.ErrOwnershipChanged)
 	}
 	if ctx.Err() == nil {
 		p.logger.Info("Update channel closed, stopping rebalancing loop")
@@ -311,6 +324,9 @@ func (p *namespaceProcessor) rebalanceShards(ctx context.Context) (err error) {
 
 	metricsLoopScope.AddCounter(metrics.ShardDistributorAssignLoopAttempts, 1)
 	defer func() {
+		if errors.Is(err, store.ErrOwnershipChanged) {
+			metricsLoopScope.AddCounter(metrics.ShardDistributorAssignLoopOwnershipConflicts, 1)
+		}
 		if err != nil {
 			metricsLoopScope.AddCounter(metrics.ShardDistributorAssignLoopFail, 1)
 		} else {
@@ -361,7 +377,7 @@ func (p *namespaceProcessor) rebalanceShardsImpl(ctx context.Context, metricsLoo
 	}
 
 	p.logger.Info("Applying new shard distribution.")
-	err = p.shardStore.AssignShards(ctx, p.namespaceCfg.Name, assignShardsRequest, p.election.Guard())
+	_, err = p.shardStore.AssignShards(ctx, p.namespaceCfg.Name, assignShardsRequest, p.election.Guard())
 	if err != nil {
 		return fmt.Errorf("assign shards: %w", err)
 	}
@@ -465,6 +481,7 @@ func (p *namespaceProcessor) buildAssignShardsRequest(
 	assignShardsRequest := store.AssignShardsRequest{
 		ShardAssignments:  assignedStates,
 		ExecutorsToDelete: slices.Collect(maps.Keys(staleExecutors)),
+		ExpectedVersion:   namespaceState.OwnershipVersion,
 	}
 	return assignShardsRequest
 }
