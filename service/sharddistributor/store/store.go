@@ -22,6 +22,9 @@ var (
 	// ErrVersionConflict is an error that is returned if during operations some precondition failed.
 	ErrVersionConflict = fmt.Errorf("version conflict")
 
+	// ErrAssignmentChanged is returned by AssignShards when the assignment revision moved past the request's.
+	ErrAssignmentChanged = fmt.Errorf("%w: assignment changed", ErrVersionConflict)
+
 	// ErrTooManyAssignmentChanges is returned by AssignShards for a request that writes and deletes
 	// more executors than MaxAssignShardsExecutors allows.
 	ErrTooManyAssignmentChanges = fmt.Errorf("too many assignment changes")
@@ -30,20 +33,17 @@ var (
 	ErrExecutorNotRunning = fmt.Errorf("executor not running")
 )
 
-// Txn represents a generic, backend-agnostic transaction.
-// It is used as a vehicle for the GuardFunc to operate on.
-type Txn interface{}
+// Condition is a backend-specific precondition that the store checks atomically with the write it
+// guards, such as a compare in an etcd transaction. A store accepts only its own backend's conditions.
+type Condition any
 
-// GuardFunc is a function that applies a transactional precondition.
-// It takes a generic transaction, applies a backend-specific guard,
-// and returns the modified transaction.
-type GuardFunc func(Txn) (Txn, error)
+// GuardFunc returns the conditions a guarded write must meet.
+type GuardFunc func() ([]Condition, error)
 
-// NopGuard is a no-op guard that can be used when no transactional
-// check is required. It simply returns the transaction as-is.
+// NopGuard is a guard without conditions, for writes that need no transactional check.
 func NopGuard() GuardFunc {
-	return func(txn Txn) (Txn, error) {
-		return txn, nil
+	return func() ([]Condition, error) {
+		return nil, nil
 	}
 }
 
@@ -54,6 +54,8 @@ type AssignShardsRequest struct {
 	ShardAssignments map[string]AssignedState
 	// ExecutorsToDelete are deleted with everything stored for them.
 	ExecutorsToDelete []string
+	// ExpectedAssignmentRevision is the AssignmentRevision the request was planned from.
+	ExpectedAssignmentRevision int64
 }
 
 type Store interface {
@@ -70,9 +72,11 @@ type Store interface {
 
 	// AssignShards assigns multiple shards to executors within a namespace and
 	// deletes specified executors.
-	// The operation is atomic and guarded by the provided GuardFunc.
-	// It returns ErrTooManyAssignmentChanges for a request with more executors than MaxAssignShardsExecutors.
-	AssignShards(ctx context.Context, namespace string, request AssignShardsRequest, guard GuardFunc) error
+	// The operation is atomic, guarded by the provided GuardFunc, and applies only while the assignment
+	// revision is still the request's, returning ErrAssignmentChanged otherwise. It returns the new
+	// assignment revision. It returns ErrTooManyAssignmentChanges for a request with more executors
+	// than MaxAssignShardsExecutors.
+	AssignShards(ctx context.Context, namespace string, request AssignShardsRequest, guard GuardFunc) (int64, error)
 
 	// RecordShardStatisticsBatch records complete statistics maps for multiple
 	// executors.
