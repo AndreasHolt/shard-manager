@@ -25,7 +25,7 @@ const (
 	// refreshOperationTimeout caps how long a singleflighted refresh can keep
 	// the singleflight key occupied. The etcd client config
 	// only sets DialTimeout, so without this bound a hung Get would block
-	// every joiner indefinitely (until stopCh closes).
+	// every joiner indefinitely.
 	refreshOperationTimeout = 5 * time.Second
 
 	// Retry bounds for a failed refresh.
@@ -37,23 +37,32 @@ const (
 	reconcileJitterCoeff = 0.2
 )
 
+type cachedNamespaceState struct {
+	shardToExecutor  map[string]*store.ShardOwner   // shardID -> shardOwner
+	executorToShards map[*store.ShardOwner][]string // executor -> shardIDs
+	drainedShards    map[string]struct{}            // set of shard IDs marked drained
+	lastRevision     int64                          // etcd store revision of the last applied state
+	assignmentRev    int64                          // assignment revision of the last applied state
+}
+
+func newCachedNamespaceState() cachedNamespaceState {
+	return cachedNamespaceState{
+		shardToExecutor:  make(map[string]*store.ShardOwner),
+		executorToShards: make(map[*store.ShardOwner][]string),
+		drainedShards:    make(map[string]struct{}),
+	}
+}
+
 type shardCache struct {
 	sync.RWMutex
-
-	shardToExecutor  map[string]*store.ShardOwner   // shardID -> shardOwner
-	shardOwners      map[string]*store.ShardOwner   // executorID -> shardOwner
-	executorToShards map[*store.ShardOwner][]string // executor -> shardIDs
-	executorRevision map[string]int64
-	drainedShards    map[string]struct{} // set of shard IDs marked drained
-	lastRevision     int64               // etcd store revision of the last applied snapshot
-	assignmentRev    int64               // assignment revision of the last applied snapshot
-	namespace        string
-	stopCh           chan struct{}
-	wg               sync.WaitGroup
-	logger           log.Logger
-	executorStore    store.Store
-	pubSub           *executorStatePubSub
-	timeSource       clock.TimeSource
+	state         cachedNamespaceState
+	namespace     string
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	logger        log.Logger
+	executorStore store.Store
+	pubSub        *executorStatePubSub
+	timeSource    clock.TimeSource
 
 	// refreshSF deduplicates concurrent cache-miss refreshes. When N callers
 	// simultaneously miss the cache, only one of them performs the etcd read;
@@ -62,6 +71,9 @@ type shardCache struct {
 	// refreshTimeout bounds an in-flight refresh; defaults to
 	// refreshOperationTimeout.
 	refreshTimeout time.Duration
+
+	// rangeCover is the last valid range cover read, nil while no ranges are stored or none was valid.
+	rangeCover *store.RangeCover
 }
 
 var _ ShardCache = (*shardCache)(nil)
@@ -73,18 +85,13 @@ func NewShardCache(namespace string, executorStore store.Store, logger log.Logge
 
 func newShardCache(namespace string, executorStore store.Store, logger log.Logger, timeSource clock.TimeSource) *shardCache {
 	return &shardCache{
-		shardToExecutor:  make(map[string]*store.ShardOwner),
-		executorToShards: make(map[*store.ShardOwner][]string),
-		executorRevision: make(map[string]int64),
-		shardOwners:      make(map[string]*store.ShardOwner),
-		drainedShards:    make(map[string]struct{}),
-		namespace:        namespace,
-		stopCh:           make(chan struct{}),
-		logger:           logger.WithTags(tag.ShardNamespace(namespace)),
-		executorStore:    executorStore,
-		pubSub:           newExecutorStatePubSub(),
-		timeSource:       timeSource,
-		refreshTimeout:   refreshOperationTimeout,
+		state:          newCachedNamespaceState(),
+		namespace:      namespace,
+		logger:         logger.WithTags(tag.ShardNamespace(namespace)),
+		executorStore:  executorStore,
+		pubSub:         newExecutorStatePubSub(),
+		timeSource:     timeSource,
+		refreshTimeout: refreshOperationTimeout,
 	}
 }
 
@@ -94,17 +101,17 @@ func (c *shardCache) Start() error {
 		return fmt.Errorf("subscribe to namespace changes: %w", err)
 	}
 
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
-		c.namespaceRefreshLoop(changeCh)
-	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	c.cancel = cancel
+	c.wg.Go(func() { c.namespaceRefreshLoop(ctx, changeCh) })
 
 	return nil
 }
 
 func (c *shardCache) Stop() {
-	close(c.stopCh)
+	if c.cancel != nil {
+		c.cancel()
+	}
 	c.wg.Wait()
 }
 
@@ -119,9 +126,9 @@ func (c *shardCache) GetShardOwner(ctx context.Context, shardID string) (*store.
 		return nil, store.ErrShardDrained
 	}
 
-	shardOwner, err := c.getShardOwnerInMap(ctx, &c.shardToExecutor, shardID)
+	shardOwner, err := c.lookupShardOwner(ctx, shardID)
 	if err != nil {
-		return nil, fmt.Errorf("get shard owner in map: %w", err)
+		return nil, fmt.Errorf("lookup shard owner: %w", err)
 	}
 	if shardOwner != nil {
 		return shardOwner, nil
@@ -145,25 +152,13 @@ func (c *shardCache) IsShardDrained(ctx context.Context, shardID string) (bool, 
 }
 
 // lookupDrained reports whether the shard is drained, and whether the cache holds a
-// loaded snapshot at all
+// loaded state at all
 func (c *shardCache) lookupDrained(shardID string) (drained, loaded bool) {
 	c.RLock()
 	defer c.RUnlock()
 
-	_, drained = c.drainedShards[shardID]
-	return drained, c.lastRevision > 0
-}
-
-func (c *shardCache) GetExecutor(ctx context.Context, executorID string) (*store.ShardOwner, error) {
-	shardOwner, err := c.getShardOwnerInMap(ctx, &c.shardOwners, executorID)
-	if err != nil {
-		return nil, fmt.Errorf("get shard owner in map: %w", err)
-	}
-	if shardOwner != nil {
-		return shardOwner, nil
-	}
-
-	return nil, store.ErrExecutorNotFound
+	_, drained = c.state.drainedShards[shardID]
+	return drained, c.state.lastRevision > 0
 }
 
 func (c *shardCache) Subscribe() (<-chan struct{}, func()) {
@@ -178,25 +173,27 @@ func newRefreshRetrier(timeSource clock.TimeSource) backoff.Retrier {
 	return backoff.NewRetrier(retryPolicy, timeSource)
 }
 
-func (c *shardCache) namespaceRefreshLoop(changeCh <-chan struct{}) {
+func (c *shardCache) namespaceRefreshLoop(ctx context.Context, changeCh <-chan struct{}) {
 	retrier := newRefreshRetrier(c.timeSource)
 
 	delay := c.nextDelay(nil, retrier)
-	for c.waitForRefresh(changeCh, delay) {
-		// Bounded so a stuck etcd call can't block this loop from observing stopCh.
-		err := c.refreshWithTimeout()
+	for c.waitForRefresh(ctx, changeCh, delay) {
+		err := c.refreshWithTimeout(ctx)
+		if ctx.Err() != nil {
+			return
+		}
 		delay = c.nextDelay(err, retrier)
 	}
 }
 
 // waitForRefresh waits for a change signal or delay, returning false on stop.
-func (c *shardCache) waitForRefresh(changeCh <-chan struct{}, delay time.Duration) bool {
+func (c *shardCache) waitForRefresh(ctx context.Context, changeCh <-chan struct{}, delay time.Duration) bool {
 	timer := c.timeSource.NewTimer(delay)
 	defer timer.Stop()
 
 	select {
-	case <-c.stopCh:
-		c.logger.Info("stop channel closed, exiting namespaceRefreshLoop")
+	case <-ctx.Done():
+		c.logger.Info("context done, exiting namespaceRefreshLoop")
 		return false
 
 	case _, ok := <-changeCh:
@@ -243,9 +240,9 @@ func (c *shardCache) refresh(ctx context.Context) error {
 	return nil
 }
 
-// refreshWithTimeout refreshes under a fresh background context bounded by refreshTimeout.
-func (c *shardCache) refreshWithTimeout() error {
-	refreshCtx, cancel := context.WithTimeout(context.Background(), c.refreshTimeout)
+// refreshWithTimeout refreshes under ctx bounded by refreshTimeout.
+func (c *shardCache) refreshWithTimeout(ctx context.Context) error {
+	refreshCtx, cancel := context.WithTimeout(ctx, c.refreshTimeout)
 	defer cancel()
 	return c.refresh(refreshCtx)
 }
@@ -259,28 +256,28 @@ func (c *shardCache) GetShardAssignments() store.AssignmentSnapshot {
 func (c *shardCache) GetShardAssignmentsIfNewer(knownRevision int64) (store.AssignmentSnapshot, bool) {
 	c.RLock()
 	defer c.RUnlock()
-	if c.assignmentRev <= knownRevision {
-		return store.AssignmentSnapshot{AssignmentRevision: c.assignmentRev}, false
+	if c.state.assignmentRev <= knownRevision {
+		return store.AssignmentSnapshot{AssignmentRevision: c.state.assignmentRev}, false
 	}
 	return c.snapshotLocked(), true
 }
 
 // snapshotLocked copies the cached state. The caller must hold the lock.
 func (c *shardCache) snapshotLocked() store.AssignmentSnapshot {
-	shardAssignments := make(map[*store.ShardOwner][]string, len(c.executorToShards))
-	for executor, shardIDs := range c.executorToShards {
+	shardAssignments := make(map[*store.ShardOwner][]string, len(c.state.executorToShards))
+	for executor, shardIDs := range c.state.executorToShards {
 		shardAssignments[executor] = slices.Clone(shardIDs)
 	}
 
 	return store.AssignmentSnapshot{
 		ExecutorToShards:   shardAssignments,
-		DrainedShards:      maps.Clone(c.drainedShards),
-		AssignmentRevision: c.assignmentRev,
+		DrainedShards:      maps.Clone(c.state.drainedShards),
+		RangeCover:         c.rangeCover,
+		AssignmentRevision: c.state.assignmentRev,
 	}
 }
 
-// refreshNamespaceState reads every keyspace the cache tracks in one store call, so both
-// the executor state and the drained set advance together under a single store revision.
+// refreshNamespaceState reads every keyspace the cache tracks at one store revision.
 func (c *shardCache) refreshNamespaceState(ctx context.Context) (bool, error) {
 	state, err := c.executorStore.GetAssignmentState(ctx, c.namespace)
 	if err != nil {
@@ -291,58 +288,87 @@ func (c *shardCache) refreshNamespaceState(ctx context.Context) (bool, error) {
 }
 
 func (c *shardCache) applyNamespaceState(state *store.AssignmentState) bool {
-	shardToExecutor := make(map[string]*store.ShardOwner)
-	executorState := make(map[*store.ShardOwner][]string)
-	executorRevision := make(map[string]int64)
 	shardOwners := make(map[string]*store.ShardOwner)
-
+	newState := cachedNamespaceState{
+		shardToExecutor:  make(map[string]*store.ShardOwner),
+		executorToShards: make(map[*store.ShardOwner][]string),
+		drainedShards:    state.DrainedShards,
+		lastRevision:     state.Revision,
+		assignmentRev:    state.AssignmentRevision,
+	}
 	for executorID, executorMetadata := range state.ExecutorMetadata {
 		shardOwner := getOrCreateShardOwner(shardOwners, executorID)
 
 		if assigned, ok := state.ShardAssignments[executorID]; ok {
 			shardIDs := make([]string, 0, len(assigned.AssignedShards))
 			for shardID := range assigned.AssignedShards {
-				shardToExecutor[shardID] = shardOwner
+				newState.shardToExecutor[shardID] = shardOwner
 				shardIDs = append(shardIDs, shardID)
 			}
-			executorState[shardOwner] = shardIDs
-			executorRevision[executorID] = assigned.ModRevision
+			newState.executorToShards[shardOwner] = shardIDs
 		}
 
 		maps.Copy(shardOwner.Metadata, executorMetadata)
 	}
 
-	return c.replaceNamespaceState(state.Revision, state.AssignmentRevision, shardToExecutor, executorState, executorRevision, shardOwners, state.DrainedShards)
+	return c.replaceNamespaceState(newState, shardOwners, state.Ranges)
 }
 
 func (c *shardCache) replaceNamespaceState(
-	storeRevision int64,
-	assignmentRevision int64,
-	shardToExecutor map[string]*store.ShardOwner,
-	executorState map[*store.ShardOwner][]string,
-	executorRevision map[string]int64,
+	newState cachedNamespaceState,
 	shardOwners map[string]*store.ShardOwner,
-	drainedShards map[string]struct{},
+	ranges []*store.RangeAssignment,
 ) bool {
 	c.Lock()
 	defer c.Unlock()
 
-	if storeRevision <= c.lastRevision {
+	if newState.lastRevision <= c.state.lastRevision {
 		c.logger.Debug("skipping stale cache update",
-			tag.Dynamic("storeRevision", storeRevision),
-			tag.Dynamic("lastRevision", c.lastRevision),
+			tag.Dynamic("storeRevision", newState.lastRevision),
+			tag.Dynamic("lastRevision", c.state.lastRevision),
 		)
 		return false
 	}
 
-	c.lastRevision = storeRevision
-	c.assignmentRev = assignmentRevision
-	c.shardToExecutor = shardToExecutor
-	c.executorToShards = executorState
-	c.executorRevision = executorRevision
-	c.shardOwners = shardOwners
-	c.drainedShards = drainedShards
+	cover := c.nextRangeCoverLocked(ranges)
+	addRangeOwners(newState.executorToShards, cover, shardOwners)
+
+	c.state = newState
+	c.rangeCover = cover
 	return true
+}
+
+// nextRangeCoverLocked returns nil when no ranges are stored, and the current cover when they do
+// not form a valid one. The caller must hold the lock.
+func (c *shardCache) nextRangeCoverLocked(ranges []*store.RangeAssignment) *store.RangeCover {
+	// The read is at one revision, so an empty one means no ranges are stored.
+	if len(ranges) == 0 {
+		return nil
+	}
+
+	cover, err := store.NewRangeCover(ranges)
+	if err != nil {
+		c.logger.Error("invalid range cover, keeping the previous one", tag.Error(err))
+		return c.rangeCover
+	}
+	return cover
+}
+
+// addRangeOwners adds each cover owner that has a metadata record, keeping the discrete shards it
+// already has. An owner with no record is skipped, since a client could not route to it.
+func addRangeOwners(executorState map[*store.ShardOwner][]string, cover *store.RangeCover, owners map[string]*store.ShardOwner) {
+	if cover == nil {
+		return
+	}
+	for _, r := range cover.Ranges() {
+		owner, ok := owners[r.ExecutorID]
+		if !ok {
+			continue
+		}
+		if _, ok := executorState[owner]; !ok {
+			executorState[owner] = nil
+		}
+	}
 }
 
 // getOrCreateShardOwner retrieves an existing ShardOwner from the map or creates a new one if it doesn't exist
@@ -358,11 +384,11 @@ func getOrCreateShardOwner(shardOwners map[string]*store.ShardOwner, executorID 
 	return shardOwner
 }
 
-// getShardOwnerInMap retrieves a shard owner from the map if it exists, otherwise it refreshes the cache and tries again
-// it takes a pointer to the map. When the cache is refreshed, the map is updated, so we need to pass a pointer to the map
-func (c *shardCache) getShardOwnerInMap(ctx context.Context, m *map[string]*store.ShardOwner, key string) (*store.ShardOwner, error) {
+// lookupShardOwner returns the owner of the shard. On a miss it refreshes the cache and
+// looks again, and it returns nil when the shard still has no owner.
+func (c *shardCache) lookupShardOwner(ctx context.Context, shardID string) (*store.ShardOwner, error) {
 	c.RLock()
-	shardOwner, ok := (*m)[key]
+	shardOwner, ok := c.state.shardToExecutor[shardID]
 	c.RUnlock()
 	if ok {
 		return shardOwner, nil
@@ -373,7 +399,7 @@ func (c *shardCache) getShardOwnerInMap(ctx context.Context, m *map[string]*stor
 	}
 
 	c.RLock()
-	shardOwner, ok = (*m)[key]
+	shardOwner, ok = c.state.shardToExecutor[shardID]
 	c.RUnlock()
 	if ok {
 		return shardOwner, nil
@@ -383,13 +409,12 @@ func (c *shardCache) getShardOwnerInMap(ctx context.Context, m *map[string]*stor
 
 // refreshSingleFlight collapses concurrent cache-miss refreshes into a single
 // etcd read.
-// The refresh runs under a fresh background context bounded by
-// refreshTimeout: detached so the leader's cancellation cannot poison the
-// flight for joiners, bounded, so a hung etcd read cannot hold the singleflight
-// key indefinitely.
 func (c *shardCache) refreshSingleFlight(ctx context.Context) error {
 	ch := c.refreshSF.DoChan(refreshSingleFlightKey, func() (interface{}, error) {
-		return nil, c.refreshWithTimeout()
+		// Detached from ctx so the leader's cancellation cannot poison the flight
+		// for joiners. refreshWithTimeout still bounds it, so a hung etcd read
+		// cannot hold the singleflight key indefinitely.
+		return nil, c.refreshWithTimeout(context.Background())
 	})
 
 	select {

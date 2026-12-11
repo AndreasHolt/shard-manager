@@ -21,8 +21,25 @@ jobs:
           go-version: '1.26.9'
           cache: true
 
+      - name: Start etcd
+        run: |
+          docker compose -f docker/github_actions/docker-compose.yml up -d etcd
+          # Wait for etcd to be ready
+          for i in {1..30}; do
+            if docker compose -f docker/github_actions/docker-compose.yml exec -T etcd etcdctl endpoint health 2>/dev/null; then
+              echo "etcd is ready"
+              break
+            fi
+            echo "Waiting for etcd... ($i/30)"
+            sleep 1
+          done
+
       - name: Run unit tests with coverage
-        run: make cover_profile
+        run: ETCD=1 ETCD_ENDPOINTS=http://localhost:2379 make cover_profile
+
+      - name: Stop etcd
+        if: always()
+        run: docker compose -f docker/github_actions/docker-compose.yml down
 
       - name: Generate coverage metadata
         run: ./scripts/github_actions/gen_coverage_metadata.sh .build/coverage/metadata.txt
@@ -36,6 +53,30 @@ jobs:
             .build/coverage/*.out
             .build/coverage/metadata.txt
 
+  codecov:
+    needs: golang-unit-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC upload auth, the action falls back to tokenless on fork PRs
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download coverage artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: go-unit-test-coverage
+          path: .build/coverage
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: .build/coverage/unit_cover.out
+          disable_search: true
+          use_oidc: true
+          fail_ci_if_error: true
 
   golangci-lint-validate-code-is-clean:
     name: Golangci lint validate code is clean
@@ -55,39 +96,3 @@ jobs:
 
       - name: Run golint
         run: ./scripts/github_actions/golint.sh
-
-
-  golang-integration-test-with-etcd:
-    if: github.event_name == 'pull_request'
-    name: Golang integration test with etcd
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Go environment
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.9'
-          cache: true
-
-      - name: Start etcd
-        run: |
-          docker compose -f docker/github_actions/docker-compose.yml up -d etcd
-          # Wait for etcd to be ready
-          for i in {1..30}; do
-            if docker compose -f docker/github_actions/docker-compose.yml exec -T etcd etcdctl endpoint health 2>/dev/null; then
-              echo "etcd is ready"
-              break
-            fi
-            echo "Waiting for etcd... ($i/30)"
-            sleep 1
-          done
-
-      - name: Run integration test with etcd
-        run: ETCD_ENDPOINTS=http://localhost:2379 make integration_tests_etcd
-
-      - name: Stop etcd
-        if: always()
-        run: docker compose -f docker/github_actions/docker-compose.yml down

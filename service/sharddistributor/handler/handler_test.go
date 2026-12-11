@@ -315,6 +315,7 @@ func TestWatchNamespaceState(t *testing.T) {
 		assert.Equal(t, "executor-1", resp.Executors[0].ExecutorID)
 		assert.Equal(t, []string{"shard-drained"}, resp.DrainedShardKeys)
 		assert.Equal(t, int64(5), resp.AssignmentRevision)
+		assert.Equal(t, int64(2), resp.ShardNum)
 		return nil
 	})
 
@@ -393,7 +394,7 @@ func TestGetNamespaceStateIfNewer(t *testing.T) {
 			newer:     true,
 			want: &types.GetNamespaceStateIfNewerResponse{
 				AssignmentRevision: 43,
-				State:              &types.WatchNamespaceStateResponse{Executors: []*types.ExecutorShardAssignment{}, DrainedShardKeys: []string{"shard-1"}, AssignmentRevision: 43},
+				State:              &types.WatchNamespaceStateResponse{Executors: []*types.ExecutorShardAssignment{}, DrainedShardKeys: []string{"shard-1"}, AssignmentRevision: 43, ShardNum: 2},
 			},
 		},
 		{name: "unknown namespace", namespace: "unknown", wantErr: &types.NamespaceNotFoundError{Namespace: "unknown"}},
@@ -409,6 +410,31 @@ func TestGetNamespaceStateIfNewer(t *testing.T) {
 
 			assert.Equal(t, tt.wantErr, err)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestToWatchNamespaceStateResponse(t *testing.T) {
+	whole, err := types.NewFinalRange(make([]byte, 8))
+	require.NoError(t, err)
+	cover, err := store.NewRangeCover([]*store.RangeAssignment{{ID: "range-1", Range: whole, ExecutorID: "exec-1", Status: types.AssignmentStatusREADY}})
+	require.NoError(t, err)
+	owner := &store.ShardOwner{ExecutorID: "exec-1", Metadata: map[string]string{"grpc_address": "exec-1:1"}}
+
+	tests := []struct {
+		name  string
+		cover *store.RangeCover
+		want  []*types.RangeAssignment
+	}{
+		{name: "no cover"},
+		{name: "cover", cover: cover, want: []*types.RangeAssignment{{ID: "range-1", Range: whole, ExecutorID: "exec-1", Status: types.AssignmentStatusREADY}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := toWatchNamespaceStateResponse(store.AssignmentSnapshot{ExecutorToShards: map[*store.ShardOwner][]string{owner: nil}, RangeCover: tt.cover}, 2)
+			assert.Equal(t, tt.want, got.RangeAssignments)
+			assert.Equal(t, []*types.ExecutorShardAssignment{{ExecutorID: "exec-1", AssignedShards: []*types.Shard{}, Metadata: owner.Metadata}}, got.Executors)
 		})
 	}
 }

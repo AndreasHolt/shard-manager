@@ -307,23 +307,13 @@ const (
 
 	// ShardDistributorMaxEtcdTxnOps is the maximum number of operations per etcd transaction.
 	// etcd enforces a server-side limit (--max-txn-ops, default 128).
+	// The default is half of that to stay well within etcd's request size limit.
 	// This value must not exceed the etcd cluster's configured limit.
 	// KeyName: shardDistributor.maxEtcdTxnOps
 	// Value type: Int
-	// Default value: 128
+	// Default value: 64
 	// Allowed filters: N/A
 	ShardDistributorMaxEtcdTxnOps
-
-	// ShardDistributorFixedShardNum overrides the number of shards of a namespace.
-	// A positive value overrides the namespace's shardNum from the static config.
-	// Zero or a negative value keeps the static config.
-	// Only change it while the namespace has no heartbeating executors. The leader then deletes the
-	// stale executors with their assignments, so no shards from the previous shard count are left behind.
-	// KeyName: shardDistributor.fixedShardNum
-	// Value type: Int
-	// Default value: 0
-	// Allowed filters: namespace
-	ShardDistributorFixedShardNum
 
 	// LastIntKey must be the last one in this const group
 	LastIntKey
@@ -516,14 +506,8 @@ var IntKeys = map[IntKey]DynamicInt{
 	},
 	ShardDistributorMaxEtcdTxnOps: {
 		KeyName:      "shardDistributor.maxEtcdTxnOps",
-		Description:  "ShardDistributorMaxEtcdTxnOps is the maximum number of operations per etcd transaction, must not exceed the etcd cluster's configured --max-txn-ops limit",
-		DefaultValue: 128,
-	},
-	ShardDistributorFixedShardNum: {
-		KeyName:      "shardDistributor.fixedShardNum",
-		Filters:      []Filter{Namespace},
-		Description:  "ShardDistributorFixedShardNum overrides the number of shards of a namespace. A positive value overrides the namespace's shardNum from the static config, zero or a negative value keeps the static config. Only change it while the namespace has no heartbeating executors",
-		DefaultValue: 0,
+		Description:  "ShardDistributorMaxEtcdTxnOps is the maximum number of operations per etcd transaction, must not exceed the etcd cluster's configured --max-txn-ops limit. Defaults to half of etcd's default --max-txn-ops to stay well within the request size limit",
+		DefaultValue: 64,
 	},
 }
 
