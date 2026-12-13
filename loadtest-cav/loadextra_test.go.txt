@@ -1,0 +1,330 @@
+package testcluster
+
+// Scratch instrumentation for the compare-assignment-version load runs. Not for commit.
+
+import (
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.uber.org/zap/zapcore"
+
+	"github.com/cadence-workflow/shard-manager/common/log"
+	"github.com/cadence-workflow/shard-manager/common/log/tag"
+	"github.com/cadence-workflow/shard-manager/common/types"
+	"github.com/cadence-workflow/shard-manager/service/sharddistributor/invariant"
+)
+
+// ---------------------------------------------------------------------------
+// counting logger: counts server log lines by message and classifies errors
+
+type logStats struct {
+	mu       sync.Mutex
+	msgs     map[string]int64
+	errKinds map[string]int64
+	writes   []int64 // "writes" tag on "Applying new shard distribution."
+}
+
+var logReg = &logStats{msgs: map[string]int64{}, errKinds: map[string]int64{}}
+
+type logSnap struct {
+	msgs     map[string]int64
+	errKinds map[string]int64
+	nWrites  int
+}
+
+func (l *logStats) snap() logSnap {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := logSnap{msgs: map[string]int64{}, errKinds: map[string]int64{}, nWrites: len(l.writes)}
+	for k, v := range l.msgs {
+		s.msgs[k] = v
+	}
+	for k, v := range l.errKinds {
+		s.errKinds[k] = v
+	}
+	return s
+}
+
+func classifyErr(e string) string {
+	switch {
+	case strings.Contains(e, "assignments changed"):
+		return "assignment-revision-conflict"
+	case strings.Contains(e, "leadership may have changed"):
+		return "guard-failed"
+	case strings.Contains(e, "context deadline exceeded"):
+		return "deadline"
+	case strings.Contains(e, "context canceled"):
+		return "canceled"
+	case strings.Contains(e, "too many"), strings.Contains(e, "Too many"):
+		return "too-many-ops"
+	case strings.Contains(e, "request is too large"), strings.Contains(e, "message larger than max"):
+		return "too-large"
+	case strings.Contains(e, "version conflict"):
+		return "version-conflict-other"
+	}
+	if len(e) > 60 {
+		e = e[:60]
+	}
+	return "other:" + e
+}
+
+type countingLogger struct{}
+
+func (countingLogger) record(level, msg string, tags []tag.Tag) {
+	logReg.mu.Lock()
+	defer logReg.mu.Unlock()
+	logReg.msgs[level+" "+msg]++
+	for i := range tags {
+		f := tags[i].Field()
+		if f.Key == "error" && f.Type == zapcore.ErrorType {
+			if err, ok := f.Interface.(error); ok && err != nil {
+				logReg.errKinds[msg+" :: "+classifyErr(err.Error())]++
+			}
+		}
+		if f.Key == "writes" && msg == "Applying new shard distribution." {
+			var v int64
+			switch x := f.Interface.(type) {
+			case int:
+				v = int64(x)
+			case int64:
+				v = x
+			default:
+				v = f.Integer
+			}
+			logReg.writes = append(logReg.writes, v)
+		}
+	}
+}
+
+func (l countingLogger) Debugf(msg string, args ...any)      {}
+func (l countingLogger) Debug(msg string, tags ...tag.Tag)   {}
+func (l countingLogger) Info(msg string, tags ...tag.Tag)    { l.record("I", msg, tags) }
+func (l countingLogger) Warn(msg string, tags ...tag.Tag)    { l.record("W", msg, tags) }
+func (l countingLogger) Error(msg string, tags ...tag.Tag)   { l.record("E", msg, tags) }
+func (l countingLogger) Fatal(msg string, tags ...tag.Tag)   { l.record("F", msg, tags) }
+func (l countingLogger) WithTags(tags ...tag.Tag) log.Logger { return l }
+func (l countingLogger) SampleInfo(string, int, ...tag.Tag)  {}
+func (l countingLogger) DebugOn() bool                       { return false }
+func (l countingLogger) Helper() log.Logger                  { return l }
+
+var interestingMsgs = []string{
+	"Applying new shard distribution.",
+	"rebalance version conflict",
+	"initial rebalance version conflict",
+	"rebalance failed",
+	"initial rebalance failed",
+	"No changes to distribution detected. Skipping rebalance.",
+	"Rebalancing triggered by state change",
+}
+
+func printLogDelta(t *testing.T, before logSnap) {
+	now := logReg.snap()
+	var b strings.Builder
+	b.WriteString("  server log counts in window:\n")
+	keys := make([]string, 0, len(now.msgs))
+	for k := range now.msgs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		d := now.msgs[k] - before.msgs[k]
+		if d == 0 {
+			continue
+		}
+		show := strings.HasPrefix(k, "E ") || strings.HasPrefix(k, "W ")
+		for _, m := range interestingMsgs {
+			if strings.HasSuffix(k, m) {
+				show = true
+			}
+		}
+		if show {
+			fmt.Fprintf(&b, "    LOG %-70s %d\n", k, d)
+		}
+	}
+	ekeys := make([]string, 0, len(now.errKinds))
+	for k := range now.errKinds {
+		ekeys = append(ekeys, k)
+	}
+	sort.Strings(ekeys)
+	for _, k := range ekeys {
+		if d := now.errKinds[k] - before.errKinds[k]; d != 0 {
+			fmt.Fprintf(&b, "    ERRKIND %-70s %d\n", k, d)
+		}
+	}
+	logReg.mu.Lock()
+	ws := append([]int64(nil), logReg.writes[before.nWrites:]...)
+	logReg.mu.Unlock()
+	if len(ws) > 0 {
+		var sum, mx int64
+		for _, w := range ws {
+			sum += w
+			mx = max(mx, w)
+		}
+		fmt.Fprintf(&b, "    PLANNED rebalances=%d plannedSteps=%d maxStepsPerRebalance=%d stepsSeq=%v\n", len(ws), sum, mx, truncSeq(ws, 40))
+	}
+	fmt.Print(b.String())
+	t.Log(b.String())
+}
+
+func truncSeq(ws []int64, n int) string {
+	if len(ws) <= n {
+		return fmt.Sprint(ws)
+	}
+	return fmt.Sprint(ws[:n]) + fmt.Sprintf("...(+%d)", len(ws)-n)
+}
+
+// ---------------------------------------------------------------------------
+// store invariants over every recorded revision
+
+// checkStoreOwnership checks every revision recorded since fromRev (index) for shards on two executors.
+func (lc *loadCluster) checkStoreOwnership(t *testing.T, fromIdx int) {
+	lc.revisions.Sync(t)
+	revs := lc.revisions.Revisions()
+	if fromIdx > len(revs) {
+		fromIdx = len(revs)
+	}
+	window := revs[fromIdx:]
+	violations := invariant.Check(invariant.History{Revisions: window, End: time.Now()}, invariant.Config{HandoverWindow: lc.handoverWindow})
+	single := 0
+	for _, v := range violations {
+		if v.Rule == invariant.RuleSingleOwnerInStore {
+			single++
+			if single <= 5 {
+				fmt.Printf("    VIOLATION %v\n", v)
+			}
+		}
+	}
+	// independent count, so a change in the invariant package cannot hide anything
+	badRevs, maxDup := 0, 0
+	for _, r := range window {
+		seen := map[string]bool{}
+		dup := 0
+		for _, shards := range r.Assignments {
+			for _, s := range shards {
+				if seen[s] {
+					dup++
+				}
+				seen[s] = true
+			}
+		}
+		if dup > 0 {
+			badRevs++
+			maxDup = max(maxDup, dup)
+		}
+	}
+	line := fmt.Sprintf("INVARIANT revisionsChecked=%d singleOwnerViolations=%d revisionsWithDoubleOwner=%d maxDoubleOwnedShards=%d", len(window), single, badRevs, maxDup)
+	fmt.Println(line)
+	t.Log(line)
+	if os.Getenv("FAIL_ON_VIOLATION") != "" && (single > 0 || badRevs > 0) {
+		t.Errorf("store ownership violated: %s", line)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// churners that move the assignment version key
+
+type churner struct {
+	stop   chan struct{}
+	done   sync.WaitGroup
+	bumps  atomic.Int64
+	errors atomic.Int64
+}
+
+// startMetadataChurn makes pct% of executors (by index, including ones started later) change a metadata
+// value every `every`. Every heartbeat that carries a changed value moves the assignment version.
+func (lc *loadCluster) startMetadataChurn(pct int, every time.Duration) *churner {
+	c := &churner{stop: make(chan struct{})}
+	if pct <= 0 {
+		return c
+	}
+	c.done.Add(1)
+	go func() {
+		defer c.done.Done()
+		i := 0
+		for {
+			select {
+			case <-c.stop:
+				return
+			case <-time.After(every):
+			}
+			i++
+			lc.mu.Lock()
+			execs := append([]*synthExec(nil), lc.execs...)
+			lc.mu.Unlock()
+			n := len(execs) * pct / 100
+			for _, e := range execs[:n] {
+				e.mu.Lock()
+				md := map[string]string{}
+				for k, v := range e.metadata {
+					md[k] = v
+				}
+				md["load"] = strconv.Itoa(i)
+				e.metadata = md
+				e.mu.Unlock()
+			}
+			c.bumps.Add(int64(n))
+		}
+	}()
+	return c
+}
+
+// startDrainChurn drains and undrains one far-away shard every `every`. Each call moves the assignment version.
+func (lc *loadCluster) startDrainChurn(every time.Duration) *churner {
+	c := &churner{stop: make(chan struct{})}
+	if every <= 0 {
+		return c
+	}
+	c.done.Add(1)
+	go func() {
+		defer c.done.Done()
+		key := strconv.FormatInt(lc.ShardNum-1, 10)
+		drained := false
+		for {
+			select {
+			case <-c.stop:
+				if drained {
+					_, _ = lc.API.UndrainShards(context.Background(), &types.UndrainShardsRequest{Namespace: lc.Namespace, ShardKeys: []string{key}})
+				}
+				return
+			case <-time.After(time.Duration(float64(every) * (0.5 + rand.Float64()))):
+			}
+			var err error
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if drained {
+				_, err = lc.API.UndrainShards(ctx, &types.UndrainShardsRequest{Namespace: lc.Namespace, ShardKeys: []string{key}})
+			} else {
+				err = lc.API.DrainShards(ctx, &types.DrainShardsRequest{Namespace: lc.Namespace, ShardKeys: []string{key}})
+			}
+			cancel()
+			if err != nil {
+				c.errors.Add(1)
+				continue
+			}
+			drained = !drained
+			c.bumps.Add(1)
+		}
+	}()
+	return c
+}
+
+func (c *churner) halt() {
+	select {
+	case <-c.stop:
+	default:
+		close(c.stop)
+	}
+	c.done.Wait()
+}
+
+// setStaticMetadata gives every executor started from now on a fixed metadata value, like a real executor
+// that reports its address. Its first heartbeat creates the key, which moves the assignment version.
+var staticMetadata = os.Getenv("STATIC_MD") != ""

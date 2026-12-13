@@ -1,0 +1,30 @@
+package testcluster
+
+// Scratch: size of one WatchNamespaceState message by shard count. Not for commit.
+
+import (
+	"fmt"
+	"strconv"
+	"testing"
+
+	"github.com/cadence-workflow/shard-manager/common/types"
+	"github.com/cadence-workflow/shard-manager/common/types/mapper/proto"
+)
+
+func TestWatchMessageSizeLoad(t *testing.T) {
+	requireLoad(t)
+	for _, n := range []int{10000, 100000, 300000, 500000, 1000000} {
+		for _, e := range []int{10, 1000} {
+			resp := &types.WatchNamespaceStateResponse{ShardNum: int64(n), AssignmentRevision: 123456}
+			for i := 0; i < e; i++ {
+				resp.Executors = append(resp.Executors, &types.ExecutorShardAssignment{ExecutorID: fmt.Sprintf("8f14e45f-ceea-467f-a0e6-%012d", i), Metadata: map[string]string{"hostport": "10.0.0.1:7933"}})
+			}
+			for s := 0; s < n; s++ {
+				ex := resp.Executors[s%e]
+				ex.AssignedShards = append(ex.AssignedShards, &types.Shard{ShardKey: strconv.Itoa(s)})
+			}
+			size := proto.FromShardDistributorWatchNamespaceStateResponse(resp).Size()
+			fmt.Printf("WATCHSIZE shards=%d executors=%d bytes=%d (%.1f B/shard)\n", n, e, size, float64(size)/float64(n))
+		}
+	}
+}

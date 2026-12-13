@@ -1,0 +1,927 @@
+package testcluster
+
+// Scratch load harness. Not for commit.
+// Lives in package testcluster so it can reuse the unexported etcd backend and server wiring.
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"net/http"
+	"os"
+	"runtime"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.uber.org/fx"
+	"go.uber.org/fx/fxtest"
+	"go.uber.org/yarpc"
+	apipeer "go.uber.org/yarpc/api/peer"
+	"go.uber.org/yarpc/api/transport"
+	"go.uber.org/yarpc/peer/hostport"
+	"go.uber.org/yarpc/peer/roundrobin"
+	yarpcgrpc "go.uber.org/yarpc/transport/grpc"
+	"go.uber.org/zap/zapcore"
+	"gopkg.in/yaml.v2"
+
+	sharddistributorv1 "github.com/cadence-workflow/shard-manager/.gen/proto/sharddistributor/v1"
+	"github.com/cadence-workflow/shard-manager/client/sharddistributor"
+	"github.com/cadence-workflow/shard-manager/client/sharddistributorexecutor"
+	clientgrpc "github.com/cadence-workflow/shard-manager/client/wrappers/grpc"
+	timeoutwrapper "github.com/cadence-workflow/shard-manager/client/wrappers/timeout"
+	"github.com/cadence-workflow/shard-manager/common/clock"
+	"github.com/cadence-workflow/shard-manager/common/dynamicconfig"
+	"github.com/cadence-workflow/shard-manager/common/log"
+	"github.com/cadence-workflow/shard-manager/common/metrics"
+	"github.com/cadence-workflow/shard-manager/common/types"
+	"github.com/cadence-workflow/shard-manager/service/sharddistributor/config"
+	"github.com/cadence-workflow/shard-manager/service/sharddistributor/invariant"
+	"github.com/cadence-workflow/shard-manager/service/sharddistributor/sharddistributorfx"
+	"github.com/cadence-workflow/shard-manager/service/sharddistributor/store"
+	"github.com/cadence-workflow/shard-manager/service/sharddistributor/store/etcd/etcdclient"
+)
+
+// ---------------------------------------------------------------------------
+// etcd call accounting
+
+type opStat struct {
+	Calls, Ops, ReqBytes, RespBytes, Errors, Failed int64
+	NestedFailed                                    int64
+	MaxReqBytes, MaxOps                             int64
+	WatchEvents, WatchBytes                         int64
+}
+
+type opRegistry struct {
+	mu    sync.Mutex
+	stats map[string]*opStat
+}
+
+func newOpRegistry() *opRegistry { return &opRegistry{stats: map[string]*opStat{}} }
+
+func (r *opRegistry) add(key string, f func(s *opStat)) {
+	r.mu.Lock()
+	s, ok := r.stats[key]
+	if !ok {
+		s = &opStat{}
+		r.stats[key] = s
+	}
+	f(s)
+	r.mu.Unlock()
+}
+
+func (r *opRegistry) snapshot() map[string]opStat {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[string]opStat, len(r.stats))
+	for k, v := range r.stats {
+		out[k] = *v
+	}
+	return out
+}
+
+func diffStats(after, before map[string]opStat) map[string]opStat {
+	out := map[string]opStat{}
+	for k, a := range after {
+		b := before[k]
+		d := opStat{
+			Calls: a.Calls - b.Calls, Ops: a.Ops - b.Ops, ReqBytes: a.ReqBytes - b.ReqBytes,
+			RespBytes: a.RespBytes - b.RespBytes, Errors: a.Errors - b.Errors, Failed: a.Failed - b.Failed,
+			NestedFailed: a.NestedFailed - b.NestedFailed,
+			MaxReqBytes:  a.MaxReqBytes, MaxOps: a.MaxOps,
+			WatchEvents: a.WatchEvents - b.WatchEvents, WatchBytes: a.WatchBytes - b.WatchBytes,
+		}
+		if d.Calls != 0 || d.WatchEvents != 0 {
+			out[k] = d
+		}
+	}
+	return out
+}
+
+// caller names the store method that issued the etcd call.
+func caller() string {
+	var pcs [24]uintptr
+	n := runtime.Callers(3, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	first := ""
+	for {
+		f, more := frames.Next()
+		fn := f.Function
+		if strings.Contains(fn, "/executorstore.") || strings.Contains(fn, "/leaderstore.") {
+			short := fn[strings.LastIndex(fn, "/")+1:]
+			if first == "" {
+				first = short
+			}
+			name := short[strings.LastIndex(short, ".")+1:]
+			if name != "" && name[0] >= 'A' && name[0] <= 'Z' {
+				return short
+			}
+		}
+		if !more {
+			break
+		}
+	}
+	if first == "" {
+		return "other"
+	}
+	return first
+}
+
+type countingClient struct {
+	etcdclient.Client
+	label string
+	reg   *opRegistry
+}
+
+func (c *countingClient) key(kind string) string { return c.label + " " + kind + " " + caller() }
+
+func (c *countingClient) Get(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	k := c.key("Get")
+	resp, err := c.Client.Get(ctx, key, opts...)
+	c.reg.add(k, func(s *opStat) {
+		s.Calls++
+		s.Ops++
+		s.ReqBytes += int64(len(key))
+		if err != nil {
+			s.Errors++
+		} else {
+			s.RespBytes += int64((*etcdserverpb.RangeResponse)(resp).Size())
+		}
+	})
+	return resp, err
+}
+
+func (c *countingClient) Put(ctx context.Context, key, val string, opts ...clientv3.OpOption) (*clientv3.PutResponse, error) {
+	k := c.key("Put")
+	resp, err := c.Client.Put(ctx, key, val, opts...)
+	c.reg.add(k, func(s *opStat) {
+		s.Calls++
+		s.Ops++
+		n := int64(len(key) + len(val))
+		s.ReqBytes += n
+		s.MaxReqBytes = max(s.MaxReqBytes, n)
+		if err != nil {
+			s.Errors++
+		}
+	})
+	return resp, err
+}
+
+func (c *countingClient) Delete(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.DeleteResponse, error) {
+	k := c.key("Delete")
+	resp, err := c.Client.Delete(ctx, key, opts...)
+	c.reg.add(k, func(s *opStat) {
+		s.Calls++
+		s.Ops++
+		s.ReqBytes += int64(len(key))
+		if err != nil {
+			s.Errors++
+		}
+	})
+	return resp, err
+}
+
+func (c *countingClient) Txn(ctx context.Context) clientv3.Txn {
+	return &countingTxn{Txn: c.Client.Txn(ctx), c: c, k: c.key("Txn")}
+}
+
+func (c *countingClient) Watch(ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan {
+	k := c.key("Watch")
+	in := c.Client.Watch(ctx, key, opts...)
+	c.reg.add(k, func(s *opStat) { s.Calls++ })
+	out := make(chan clientv3.WatchResponse)
+	go func() {
+		defer close(out)
+		for resp := range in {
+			var events, bytes int64
+			for _, ev := range resp.Events {
+				events++
+				bytes += int64(ev.Kv.Size())
+				if ev.PrevKv != nil {
+					bytes += int64(ev.PrevKv.Size())
+				}
+			}
+			c.reg.add(k, func(s *opStat) { s.WatchEvents += events; s.WatchBytes += bytes })
+			select {
+			case out <- resp:
+			case <-ctx.Done():
+				// Drain so the inner watch can close.
+				for range in {
+				}
+				return
+			}
+		}
+	}()
+	return out
+}
+
+type countingTxn struct {
+	clientv3.Txn
+	c         *countingClient
+	k         string
+	cmps      int
+	then, els []clientv3.Op
+}
+
+func (t *countingTxn) If(cs ...clientv3.Cmp) clientv3.Txn {
+	t.cmps += len(cs)
+	t.Txn = t.Txn.If(cs...)
+	return t
+}
+
+func (t *countingTxn) Then(ops ...clientv3.Op) clientv3.Txn {
+	t.then = append(t.then, ops...)
+	t.Txn = t.Txn.Then(ops...)
+	return t
+}
+
+func (t *countingTxn) Else(ops ...clientv3.Op) clientv3.Txn {
+	t.els = append(t.els, ops...)
+	t.Txn = t.Txn.Else(ops...)
+	return t
+}
+
+func opBytes(ops []clientv3.Op) int64 {
+	var n int64
+	for _, op := range ops {
+		if op.IsTxn() {
+			_, thenOps, elseOps := op.Txn()
+			n += opBytes(thenOps) + opBytes(elseOps)
+			continue
+		}
+		n += int64(len(op.KeyBytes()) + len(op.ValueBytes()) + len(op.RangeBytes()))
+	}
+	return n
+}
+
+// flatOps counts operations, looking inside nested transactions.
+func flatOps(ops []clientv3.Op) int64 {
+	var n int64
+	for _, op := range ops {
+		if op.IsTxn() {
+			_, thenOps, elseOps := op.Txn()
+			n += max(flatOps(thenOps), flatOps(elseOps))
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+func (t *countingTxn) Commit() (*clientv3.TxnResponse, error) {
+	resp, err := t.Txn.Commit()
+	req := opBytes(t.then) + opBytes(t.els)
+	ops := max(int64(t.cmps), flatOps(t.then), flatOps(t.els))
+	t.c.reg.add(t.k, func(s *opStat) {
+		s.Calls++
+		s.Ops += flatOps(t.then)
+		s.ReqBytes += req
+		s.MaxReqBytes = max(s.MaxReqBytes, req)
+		s.MaxOps = max(s.MaxOps, ops)
+		if err != nil {
+			s.Errors++
+		} else {
+			s.RespBytes += int64((*etcdserverpb.TxnResponse)(resp).Size())
+			if !resp.Succeeded {
+				s.Failed++
+			}
+			for _, r := range resp.Responses {
+				if rt := r.GetResponseTxn(); rt != nil && !rt.Succeeded {
+					s.NestedFailed++
+				}
+			}
+		}
+	})
+	return resp, err
+}
+
+// ---------------------------------------------------------------------------
+// etcd server metrics
+
+var etcdMetricNames = []string{
+	"etcd_mvcc_put_total",
+	"etcd_mvcc_delete_total",
+	"etcd_mvcc_txn_total",
+	"etcd_mvcc_range_total",
+	"etcd_debugging_mvcc_events_total",
+	"etcd_network_client_grpc_received_bytes_total",
+	"etcd_network_client_grpc_sent_bytes_total",
+	"process_cpu_seconds_total",
+	"etcd_debugging_mvcc_watcher_total",
+	"etcd_debugging_mvcc_watch_stream_total",
+	"etcd_mvcc_db_total_size_in_bytes",
+	"etcd_debugging_mvcc_keys_total",
+	"etcd_server_proposals_committed_total",
+	"etcd_debugging_mvcc_slow_watcher_total",
+	"etcd_debugging_mvcc_pending_events_total",
+}
+
+func scrapeEtcd() map[string]float64 {
+	out := map[string]float64{}
+	resp, err := http.Get("http://127.0.0.1:2379/metrics")
+	if err != nil {
+		return out
+	}
+	defer resp.Body.Close()
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		name := line
+		if i := strings.IndexAny(line, "{ "); i >= 0 {
+			name = line[:i]
+		}
+		if !slices.Contains(etcdMetricNames, name) {
+			continue
+		}
+		f := strings.Fields(line)
+		v, err := strconv.ParseFloat(f[len(f)-1], 64)
+		if err == nil {
+			out[name] += v
+		}
+	}
+	return out
+}
+
+func processCPU() time.Duration {
+	var ru syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+}
+
+// ---------------------------------------------------------------------------
+// load cluster
+
+type loadOptions struct {
+	ShardNum          int64
+	Servers           int
+	HeartbeatInterval time.Duration
+	HeartbeatTTL      time.Duration
+	Period            time.Duration
+	Spectators        int
+}
+
+type loadCluster struct {
+	*Cluster
+	reg   *opRegistry
+	opts  loadOptions
+	execs []*synthExec
+	specs []*spectator
+	mu    sync.Mutex
+}
+
+func newLoadCluster(t *testing.T, opts loadOptions) *loadCluster {
+	t.Helper()
+	if opts.Servers == 0 {
+		opts.Servers = 1
+	}
+	if opts.HeartbeatInterval == 0 {
+		opts.HeartbeatInterval = time.Second
+	}
+	if opts.HeartbeatTTL == 0 {
+		opts.HeartbeatTTL = 3 * opts.HeartbeatInterval
+	}
+	if opts.Period == 0 {
+		opts.Period = etcdLeadershipTerm
+	}
+	reg := newOpRegistry()
+	backend := newEtcdBackend(t, namespace)
+	sd := backend.config
+	if comp, ok := os.LookupEnv("COMPRESSION"); ok {
+		etcdPrefix := backend.revisions.(*etcdRevisionSource).etcdPrefix
+		raw := map[string]interface{}{"endpoints": []string{"localhost:2379"}, "dialTimeout": "5s", "prefix": etcdPrefix, "compression": comp}
+		y, err := yaml.Marshal(raw)
+		require.NoError(t, err)
+		var node *config.YamlNode
+		require.NoError(t, yaml.Unmarshal(y, &node))
+		sd.Store = config.Store{StorageParams: node}
+		sd.LeaderStore = config.Store{StorageParams: node}
+	}
+	sd.Namespaces = []config.Namespace{{Name: namespace, Type: config.NamespaceTypeFixed, ShardNum: opts.ShardNum}}
+	sd.Process.Period = opts.Period
+	sd.Process.HeartbeatTTL = opts.HeartbeatTTL
+	sd.Election.FailedElectionCooldown = failedElectionCooldown
+
+	c := &Cluster{
+		Namespace:      namespace,
+		ShardNum:       opts.ShardNum,
+		handoverWindow: opts.HeartbeatTTL,
+		shardLog:       &shardLog{},
+		revisions:      backend.revisions,
+		serverConfig:   sd,
+		backend:        backend,
+		leaders:        newLeaderTracker(),
+		seed:           1,
+	}
+	t.Cleanup(c.stopServers)
+	addresses := make([]string, opts.Servers)
+	for i := range addresses {
+		s := startLoadServer(t, len(c.servers), sd, backend, c.leaders, reg)
+		c.servers = append(c.servers, s)
+		addresses[i] = s.address
+	}
+	dispatcher, peers := startLoadClientDispatcher(t, addresses)
+	_ = dispatcher
+	clientConfig := dispatcher.ClientConfig(serviceName)
+	c.peers = peers
+	c.API, c.ExecutorAPI = newClients(clientConfig)
+	lc := &loadCluster{Cluster: c, reg: reg, opts: opts}
+	t.Cleanup(lc.stopAll)
+	return lc
+}
+
+func startLoadServer(t *testing.T, index int, sd config.ShardDistribution, backend storeBackend, leaders *leaderTracker, reg *opRegistry) *server {
+	t.Helper()
+	dispatcher, address := newServerDispatcher(t)
+	app := fxtest.New(t,
+		fx.NopLogger,
+		fx.Provide(func() log.Logger { return countingLogger{} }),
+		fx.Supply(sd),
+		fx.Supply(fx.Annotate(fmt.Sprintf("%s-%d", serverHostname, index), fx.ResultTags(`name:"hostname"`))),
+		fx.Provide(
+			func() metrics.Client { return metrics.NewNoopMetricsClient() },
+			func() *dynamicconfig.Collection { return dynamicconfig.NewNopCollection() },
+			func() clock.TimeSource { return clock.NewRealTimeSource() },
+			func(lifecycle fx.Lifecycle) (*yarpc.Dispatcher, yarpc.ClientConfig) {
+				lifecycle.Append(fx.StartStopHook(dispatcher.Start, dispatcher.Stop))
+				return dispatcher, dispatcher
+			},
+		),
+		backend.module,
+		fx.Decorate(fx.Annotate(func(c etcdclient.Client) etcdclient.Client {
+			return &countingClient{Client: c, label: "store", reg: reg}
+		}, fx.ParamTags(`name:"executorstore"`), fx.ResultTags(`name:"executorstore"`))),
+		fx.Decorate(fx.Annotate(func(c etcdclient.Client) etcdclient.Client {
+			return &countingClient{Client: c, label: "leader", reg: reg}
+		}, fx.ParamTags(`name:"leaderstore"`), fx.ResultTags(`name:"leaderstore"`))),
+		fx.Decorate(func(elector store.Elector) store.Elector {
+			return &trackingElector{Elector: elector, index: index, leaders: leaders}
+		}),
+		sharddistributorfx.Module,
+		fx.Invoke(registerProcedures),
+	)
+	app.RequireStart()
+	return &server{app: app, address: address}
+}
+
+var _ = zapcore.InfoLevel
+
+func (lc *loadCluster) stopAll() {
+	for _, e := range lc.execs {
+		e.kill()
+	}
+	for _, s := range lc.specs {
+		s.stop()
+	}
+}
+
+// ---------------------------------------------------------------------------
+// synthetic executors: heartbeat exactly like the real client, without running anything
+
+type synthExec struct {
+	id, host string
+	lc       *loadCluster
+	cancel   context.CancelFunc
+	done     chan struct{}
+
+	mu                 sync.Mutex
+	assigned           map[string]*types.ShardAssignment
+	status             types.ExecutorStatus
+	metadata           map[string]string
+	heartbeats, errors atomic.Int64
+	latencyNs          atomic.Int64
+	dead               atomic.Bool
+}
+
+func (lc *loadCluster) startExecutors(n int) []*synthExec {
+	out := make([]*synthExec, 0, n)
+	lc.mu.Lock()
+	base := len(lc.execs)
+	lc.mu.Unlock()
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("exec-%05d-%d", base+i, time.Now().UnixNano()%1000000)
+		e := &synthExec{id: id, host: fmt.Sprintf("host-%05d", base+i), lc: lc, status: types.ExecutorStatusACTIVE, done: make(chan struct{})}
+		if staticMetadata {
+			e.metadata = map[string]string{"addr": e.host + ":7933"}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		e.cancel = cancel
+		go e.run(ctx)
+		out = append(out, e)
+	}
+	lc.mu.Lock()
+	lc.execs = append(lc.execs, out...)
+	lc.mu.Unlock()
+	return out
+}
+
+func (e *synthExec) run(ctx context.Context) {
+	defer close(e.done)
+	interval := e.lc.opts.HeartbeatInterval
+	timer := time.NewTimer(time.Duration(rand.Int64N(int64(interval))))
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		timer.Reset(time.Duration(float64(interval) * (0.9 + 0.2*rand.Float64())))
+		e.heartbeat(ctx)
+	}
+}
+
+func (e *synthExec) heartbeat(ctx context.Context) {
+	e.mu.Lock()
+	reports := make(map[string]*types.ShardStatusReport, len(e.assigned))
+	for shardID := range e.assigned {
+		reports[shardID] = &types.ShardStatusReport{Status: types.ShardStatusREADY, ShardLoad: 1 + rand.Float64()*0.2}
+	}
+	status := e.status
+	md := e.metadata
+	e.mu.Unlock()
+	req := &types.ExecutorHeartbeatRequest{
+		Namespace: e.lc.Namespace, ExecutorID: e.id, Status: status,
+		ShardStatusReports: reports, Metadata: md,
+		HostMetadata: &types.HostMetadata{HostName: e.host},
+	}
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	resp, err := e.lc.ExecutorAPI.Heartbeat(cctx, req)
+	e.latencyNs.Add(int64(time.Since(start)))
+	e.heartbeats.Add(1)
+	if err != nil {
+		e.errors.Add(1)
+		return
+	}
+	e.mu.Lock()
+	e.assigned = resp.ShardAssignments
+	e.mu.Unlock()
+}
+
+// kill stops heartbeating without a draining heartbeat, like a crash.
+func (e *synthExec) kill() {
+	if e.dead.Swap(true) {
+		return
+	}
+	e.cancel()
+	<-e.done
+}
+
+// stopGracefully sends the draining heartbeat the real client sends when it stops.
+func (e *synthExec) stopGracefully() {
+	if e.dead.Swap(true) {
+		return
+	}
+	e.cancel()
+	<-e.done
+	e.mu.Lock()
+	e.status = types.ExecutorStatusDRAINING
+	e.mu.Unlock()
+	e.heartbeat(context.Background())
+}
+
+func (e *synthExec) shards() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.assigned)
+}
+
+// ---------------------------------------------------------------------------
+// spectators
+
+type spectator struct {
+	cancel   context.CancelFunc
+	done     chan struct{}
+	messages atomic.Int64
+	bytes    atomic.Int64
+	errors   atomic.Int64
+}
+
+func (lc *loadCluster) startSpectators(n int) {
+	for i := 0; i < n; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		s := &spectator{cancel: cancel, done: make(chan struct{})}
+		go func() {
+			defer close(s.done)
+			for ctx.Err() == nil {
+				stream, err := lc.API.WatchNamespaceState(ctx, &types.WatchNamespaceStateRequest{Namespace: lc.Namespace})
+				if err != nil {
+					s.errors.Add(1)
+					time.Sleep(time.Second)
+					continue
+				}
+				for {
+					resp, err := stream.Recv()
+					if err != nil {
+						s.errors.Add(1)
+						break
+					}
+					s.messages.Add(1)
+					s.bytes.Add(approxWatchBytes(resp))
+				}
+			}
+		}()
+		lc.specs = append(lc.specs, s)
+	}
+}
+
+func (s *spectator) stop() { s.cancel(); <-s.done }
+
+func approxWatchBytes(resp *types.WatchNamespaceStateResponse) int64 {
+	var n int64
+	for _, e := range resp.Executors {
+		n += int64(len(e.ExecutorID)) + 4
+		for _, sh := range e.AssignedShards {
+			n += int64(len(sh.ShardKey)) + 4
+		}
+		for k, v := range e.Metadata {
+			n += int64(len(k) + len(v) + 4)
+		}
+	}
+	for _, d := range resp.DrainedShardKeys {
+		n += int64(len(d)) + 2
+	}
+	return n + 16
+}
+
+// ---------------------------------------------------------------------------
+// measurements
+
+type window struct {
+	start      time.Time
+	ops        map[string]opStat
+	etcd       map[string]float64
+	cpu        time.Duration
+	revs       int
+	heartbeats int64
+	hbErrors   int64
+	hbLatency  int64
+	specMsgs   int64
+	specBytes  int64
+	logs       logSnap
+}
+
+func (lc *loadCluster) mark() window {
+	w := window{start: time.Now(), ops: lc.reg.snapshot(), etcd: scrapeEtcd(), cpu: processCPU(), logs: logReg.snap()}
+	w.revs = len(lc.revisions.Revisions())
+	for _, e := range lc.execs {
+		w.heartbeats += e.heartbeats.Load()
+		w.hbErrors += e.errors.Load()
+		w.hbLatency += e.latencyNs.Load()
+	}
+	for _, s := range lc.specs {
+		w.specMsgs += s.messages.Load()
+		w.specBytes += s.bytes.Load()
+	}
+	return w
+}
+
+type windowReport struct {
+	Seconds          float64
+	Ops              map[string]opStat
+	Etcd             map[string]float64
+	SDCPUSeconds     float64
+	AssignmentWrites int
+	ShardMoves       int
+	Heartbeats       int64
+	HBErrors         int64
+	HBMeanLatencyMs  float64
+	SpecMsgs         int64
+	SpecBytes        int64
+	Goroutines       int
+	HeapMB           float64
+}
+
+func (lc *loadCluster) since(w window) windowReport {
+	now := lc.mark()
+	r := windowReport{Seconds: time.Since(w.start).Seconds(), Ops: diffStats(now.ops, w.ops), Etcd: map[string]float64{}}
+	for k, v := range now.etcd {
+		r.Etcd[k] = v - w.etcd[k]
+	}
+	r.Etcd["etcd_mvcc_db_total_size_in_bytes(abs)"] = now.etcd["etcd_mvcc_db_total_size_in_bytes"]
+	r.Etcd["etcd_debugging_mvcc_watcher_total(abs)"] = now.etcd["etcd_debugging_mvcc_watcher_total"]
+	r.Etcd["etcd_debugging_mvcc_watch_stream_total(abs)"] = now.etcd["etcd_debugging_mvcc_watch_stream_total"]
+	r.SDCPUSeconds = (now.cpu - w.cpu).Seconds()
+	revs := lc.revisions.Revisions()
+	r.AssignmentWrites = now.revs - w.revs
+	if now.revs > w.revs {
+		r.ShardMoves = countMoves(revs[max(w.revs-1, 0):now.revs])
+	}
+	r.Heartbeats = now.heartbeats - w.heartbeats
+	r.HBErrors = now.hbErrors - w.hbErrors
+	if r.Heartbeats > 0 {
+		r.HBMeanLatencyMs = float64(now.hbLatency-w.hbLatency) / float64(r.Heartbeats) / 1e6
+	}
+	r.SpecMsgs = now.specMsgs - w.specMsgs
+	r.SpecBytes = now.specBytes - w.specBytes
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	r.Goroutines = runtime.NumGoroutine()
+	r.HeapMB = float64(ms.HeapAlloc) / 1e6
+	return r
+}
+
+// countMoves counts shards whose owner changes between consecutive recorded revisions.
+func countMoves(revs []invariantRevision) int {
+	moves := 0
+	var prev map[string]string
+	for _, rev := range revs {
+		owners := ownerByShard(rev)
+		if prev != nil {
+			for s, o := range prev {
+				if n, ok := owners[s]; ok && n != o {
+					moves++
+				}
+			}
+		}
+		prev = owners
+	}
+	return moves
+}
+
+func (r windowReport) print(t *testing.T, title string) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n=== %s (%.1fs) ===\n", title, r.Seconds)
+	fmt.Fprintf(&b, "assignment writes=%d shard moves=%d heartbeats=%d (%.0f/s) hbErrors=%d hbLatency=%.1fms spectatorMsgs=%d spectatorBytes=%d sdCPU=%.2fs goroutines=%d heap=%.0fMB\n",
+		r.AssignmentWrites, r.ShardMoves, r.Heartbeats, float64(r.Heartbeats)/r.Seconds, r.HBErrors, r.HBMeanLatencyMs, r.SpecMsgs, r.SpecBytes, r.SDCPUSeconds, r.Goroutines, r.HeapMB)
+	keys := make([]string, 0, len(r.Etcd))
+	for k := range r.Etcd {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		fmt.Fprintf(&b, "  etcd %-55s %14.0f  (%.1f/s)\n", k, r.Etcd[k], r.Etcd[k]/r.Seconds)
+	}
+	okeys := make([]string, 0, len(r.Ops))
+	for k := range r.Ops {
+		okeys = append(okeys, k)
+	}
+	sort.Slice(okeys, func(i, j int) bool {
+		return r.Ops[okeys[i]].ReqBytes+r.Ops[okeys[i]].RespBytes+r.Ops[okeys[i]].WatchBytes > r.Ops[okeys[j]].ReqBytes+r.Ops[okeys[j]].RespBytes+r.Ops[okeys[j]].WatchBytes
+	})
+	fmt.Fprintf(&b, "  %-70s %8s %8s %12s %12s %10s %8s %6s %6s %10s %12s %6s\n", "call", "calls", "ops", "reqB", "respB", "maxReqB", "maxOps", "err", "fail", "watchEv", "watchB", "nfail")
+	for _, k := range okeys {
+		s := r.Ops[k]
+		fmt.Fprintf(&b, "  %-70s %8d %8d %12d %12d %10d %8d %6d %6d %10d %12d %6d\n", k, s.Calls, s.Ops, s.ReqBytes, s.RespBytes, s.MaxReqBytes, s.MaxOps, s.Errors, s.Failed, s.WatchEvents, s.WatchBytes, s.NestedFailed)
+	}
+	t.Log(b.String())
+	fmt.Println(b.String())
+}
+
+// converged reports whether the latest committed assignment gives every non-drained shard to exactly one
+// live executor, and every live executor has heard about its assignment.
+func (lc *loadCluster) converged(drained map[string]bool) error {
+	return lc.convergedExcluding(drained, nil)
+}
+
+func (lc *loadCluster) convergedExcluding(drained map[string]bool, drainedHosts map[string]bool) error {
+	revs := lc.revisions.Revisions()
+	if len(revs) == 0 {
+		return fmt.Errorf("no assignment")
+	}
+	latest := revs[len(revs)-1]
+	live := map[string]*synthExec{}
+	for _, e := range lc.execs {
+		if !e.dead.Load() && !drainedHosts[e.host] {
+			live[e.id] = e
+		}
+	}
+	seen := map[string]bool{}
+	for execID, shards := range latest.Assignments {
+		if len(shards) == 0 {
+			continue
+		}
+		if _, ok := live[execID]; !ok {
+			return fmt.Errorf("dead executor %s still holds %d shards", execID, len(shards))
+		}
+		for _, s := range shards {
+			if seen[s] {
+				return fmt.Errorf("shard %s assigned twice", s)
+			}
+			seen[s] = true
+		}
+		if got := live[execID].shards(); got != len(shards) {
+			return fmt.Errorf("executor %s has %d shards, store says %d", execID, got, len(shards))
+		}
+	}
+	want := 0
+	for i := int64(0); i < lc.ShardNum; i++ {
+		if !drained[strconv.FormatInt(i, 10)] {
+			want++
+		}
+	}
+	if len(seen) != want {
+		return fmt.Errorf("%d of %d shards assigned", len(seen), want)
+	}
+	return nil
+}
+
+func (lc *loadCluster) waitConverged(t *testing.T, drained map[string]bool, timeout time.Duration) (time.Duration, error) {
+	return lc.waitConvergedExcluding(t, drained, nil, timeout)
+}
+
+func (lc *loadCluster) waitConvergedExcluding(t *testing.T, drained, drainedHosts map[string]bool, timeout time.Duration) (time.Duration, error) {
+	start := time.Now()
+	var err error
+	for time.Since(start) < timeout {
+		lc.revisions.Sync(t)
+		if err = lc.convergedExcluding(drained, drainedHosts); err == nil {
+			return time.Since(start), nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return time.Since(start), err
+}
+
+func (lc *loadCluster) balance() (minS, maxS int) {
+	minS = 1 << 30
+	for _, e := range lc.execs {
+		if e.dead.Load() {
+			continue
+		}
+		n := e.shards()
+		minS = min(minS, n)
+		maxS = max(maxS, n)
+	}
+	return
+}
+
+func envInt(name string, def int) int {
+	if v := os.Getenv(name); v != "" {
+		n, err := strconv.Atoi(v)
+		if err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func envDur(name string, def time.Duration) time.Duration {
+	if v := os.Getenv(name); v != "" {
+		d, err := time.ParseDuration(v)
+		if err == nil {
+			return d
+		}
+	}
+	return def
+}
+
+func requireLoad(t *testing.T) {
+	if os.Getenv("LOADTEST") == "" {
+		t.Skip("set LOADTEST=1")
+	}
+}
+
+var _ = require.NoError
+
+type invariantRevision = invariant.Revision
+
+func newClients(clientConfig transport.ClientConfig) (sharddistributor.Client, sharddistributorexecutor.Client) {
+	apiClient := clientgrpc.NewShardDistributorClient(sharddistributorv1.NewShardDistributorAPIYARPCClient(clientConfig))
+	execClient := clientgrpc.NewShardDistributorExecutorClient(sharddistributorv1.NewShardDistributorExecutorAPIYARPCClient(clientConfig))
+	return timeoutwrapper.NewShardDistributorClient(apiClient, timeoutwrapper.ShardDistributorDefaultTimeout), execClient
+}
+
+// startLoadClientDispatcher adds peers after start, so removing a stopped server does not fail at cleanup.
+func startLoadClientDispatcher(t *testing.T, addresses []string) (*yarpc.Dispatcher, *roundrobin.List) {
+	t.Helper()
+	transport := yarpcgrpc.NewTransport()
+	peers := roundrobin.New(transport)
+	outbound := transport.NewOutbound(peers)
+	dispatcher := yarpc.NewDispatcher(yarpc.Config{
+		Name:      serviceName + "-client",
+		Outbounds: yarpc.Outbounds{serviceName: {Unary: outbound, Stream: outbound}},
+	})
+	require.NoError(t, dispatcher.Start())
+	ids := make([]apipeer.Identifier, len(addresses))
+	for i, a := range addresses {
+		ids[i] = hostport.Identify(a)
+	}
+	require.NoError(t, peers.Update(apipeer.ListUpdates{Additions: ids}))
+	t.Cleanup(func() { _ = dispatcher.Stop() })
+	return dispatcher, peers
+}
+
+// stopLeaderServer stops the leading server and removes it from the client peers.
+func (lc *loadCluster) stopLeaderServer(t *testing.T) int {
+	stopped := lc.WaitForLeader(t)
+	lc.servers[stopped].stop()
+	require.NoError(t, lc.peers.Update(apipeer.ListUpdates{Removals: []apipeer.Identifier{hostport.Identify(lc.servers[stopped].address)}}))
+	return stopped
+}

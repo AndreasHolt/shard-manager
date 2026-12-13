@@ -1,0 +1,347 @@
+package testcluster
+
+// Scratch load scenarios. Not for commit.
+// LOADTEST=1 ETCD=1 go test ./service/sharddistributor/testcluster -run TestLoad -v -timeout 2h
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"runtime"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/cadence-workflow/shard-manager/common/types"
+)
+
+func loadOptsFromEnv() loadOptions {
+	return loadOptions{
+		ShardNum:          int64(envInt("SHARDS", 1000)),
+		Servers:           envInt("SERVERS", 1),
+		HeartbeatInterval: envDur("HB", time.Second),
+		Spectators:        envInt("SPECS", 0),
+	}
+}
+
+// TestLoadSteady: start, converge, then measure an idle window.
+func TestLoadSteady(t *testing.T) {
+	requireLoad(t)
+	opts := loadOptsFromEnv()
+	execs := envInt("EXECS", 10)
+	lc := newLoadCluster(t, opts)
+	lc.startSpectators(opts.Spectators)
+	w0 := lc.mark()
+	lc.startExecutors(execs)
+	d, err := lc.waitConverged(t, nil, envDur("CONVERGE", 60*time.Second))
+	t.Logf("initial convergence: %s err=%v", d, err)
+	lc.since(w0).print(t, "startup")
+	time.Sleep(3 * time.Second)
+	w := lc.mark()
+	time.Sleep(envDur("WINDOW", 20*time.Second))
+	r := lc.since(w)
+	minS, maxS := lc.balance()
+	t.Logf("balance min=%d max=%d", minS, maxS)
+	r.print(t, "steady")
+}
+
+// setupConverged starts a cluster with EXECS executors and SPECS spectators and waits until it settles.
+func setupConverged(t *testing.T) (*loadCluster, []*synthExec) {
+	opts := loadOptsFromEnv()
+	lc := newLoadCluster(t, opts)
+	lc.startSpectators(opts.Spectators)
+	w0 := lc.mark()
+	var setupChurn *churner
+	if os.Getenv("CHURN_FROM_START") != "" {
+		setupChurn = lc.startMetadataChurn(envInt("MD_CHURN_PCT", 0), envDur("MD_CHURN_EVERY", 500*time.Millisecond))
+	}
+	execs := lc.startExecutors(envInt("EXECS", 10))
+	d, err := lc.waitConverged(t, nil, envDur("CONVERGE", 90*time.Second))
+	if setupChurn != nil {
+		setupChurn.halt()
+	}
+	t.Logf("initial convergence: %s err=%v", d, err)
+	minS, maxS := lc.balance()
+	fmt.Printf("COLDSTART convergence=%s err=%v balance=%d..%d\n", d, err, minS, maxS)
+	lc.since(w0).print(t, "coldstart")
+	lc.checkStoreOwnership(t, 0)
+	printLogDelta(t, w0.logs)
+	fmt.Printf("SETUP shards=%d execs=%d servers=%d specs=%d hb=%s initialConvergence=%s err=%v\n",
+		opts.ShardNum, len(execs), opts.Servers, opts.Spectators, opts.HeartbeatInterval, d, err)
+	time.Sleep(envDur("SETTLE", 5*time.Second))
+	return lc, execs
+}
+
+func shardsOf(execs []*synthExec) int {
+	n := 0
+	for _, e := range execs {
+		n += e.shards()
+	}
+	return n
+}
+
+func reportStorm(t *testing.T, lc *loadCluster, w window, name string, d time.Duration, err error, minimum int) {
+	time.Sleep(envDur("TRAIL", 5*time.Second))
+	r := lc.since(w)
+	lc.checkStoreOwnership(t, max(w.revs-1, 0))
+	printLogDelta(t, w.logs)
+	minS, maxS := lc.balance()
+	fmt.Printf("STORM %s convergence=%s err=%v minimumMoves=%d balance=%d..%d\n", name, d, err, minimum, minS, maxS)
+	r.print(t, "storm "+name)
+}
+
+// TestLoadStorm applies the storm named by STORM once the cluster has settled.
+func TestLoadStorm(t *testing.T) {
+	requireLoad(t)
+	lc, execs := setupConverged(t)
+	frac := float64(envInt("FRACTION_PCT", 10)) / 100
+	n := int(float64(len(execs)) * frac)
+	storm := os.Getenv("STORM")
+	timeout := envDur("STORM_TIMEOUT", 60*time.Second)
+	mdChurn := lc.startMetadataChurn(envInt("MD_CHURN_PCT", 0), envDur("MD_CHURN_EVERY", 500*time.Millisecond))
+	drainChurn := lc.startDrainChurn(envDur("DRAIN_CHURN_EVERY", 0))
+	defer func() {
+		mdChurn.halt()
+		drainChurn.halt()
+		fmt.Printf("CHURN metadataBumps=%d drainBumps=%d drainErrors=%d\n", mdChurn.bumps.Load(), drainChurn.bumps.Load(), drainChurn.errors.Load())
+	}()
+	if d := envDur("CHURN_WARMUP", 0); d > 0 {
+		time.Sleep(d)
+	}
+	leaderStopAfter := envDur("STOP_LEADER_AFTER", 0)
+	if leaderStopAfter > 0 {
+		go func() {
+			time.Sleep(leaderStopAfter)
+			stopped := lc.stopLeaderServer(t)
+			fmt.Printf("STOPPED leader server %d at +%s\n", stopped, leaderStopAfter)
+		}()
+	}
+	w := lc.mark()
+	switch storm {
+	case "kill":
+		victims := execs[:n]
+		minimum := shardsOf(victims)
+		var wg sync.WaitGroup
+		for _, e := range victims {
+			wg.Go(e.kill)
+		}
+		wg.Wait()
+		d, err := lc.waitConverged(t, nil, timeout)
+		reportStorm(t, lc, w, fmt.Sprintf("kill %d/%d", n, len(execs)), d, err, minimum)
+	case "graceful":
+		victims := execs[:n]
+		minimum := shardsOf(victims)
+		var wg sync.WaitGroup
+		for _, e := range victims {
+			wg.Go(e.stopGracefully)
+		}
+		wg.Wait()
+		d, err := lc.waitConverged(t, nil, timeout)
+		reportStorm(t, lc, w, fmt.Sprintf("graceful %d/%d", n, len(execs)), d, err, minimum)
+	case "scaleup":
+		before := len(execs)
+		lc.startExecutors(n)
+		d, err := lc.waitConverged(t, nil, timeout)
+		reportStorm(t, lc, w, fmt.Sprintf("scaleup +%d to %d", n, before+n), d, err, int(lc.ShardNum)*n/(before+n))
+	case "drainhosts":
+		hosts := map[string]bool{}
+		req := &types.DrainHostsRequest{Namespace: lc.Namespace}
+		minimum := 0
+		for _, e := range execs[:n] {
+			hosts[e.host] = true
+			req.Hosts = append(req.Hosts, &types.DrainedHost{Hostname: e.host})
+			minimum += e.shards()
+		}
+		require.NoError(t, lc.API.DrainHosts(context.Background(), req))
+		d, err := lc.waitConvergedExcluding(t, nil, hosts, timeout)
+		reportStorm(t, lc, w, fmt.Sprintf("drain %d/%d hosts", n, len(execs)), d, err, minimum)
+		w = lc.mark()
+		names := make([]string, 0, len(hosts))
+		for h := range hosts {
+			names = append(names, h)
+		}
+		_, uerr := lc.API.UndrainHosts(context.Background(), &types.UndrainHostsRequest{Namespace: lc.Namespace, Hostnames: names})
+		require.NoError(t, uerr)
+		d, err = lc.waitConverged(t, nil, timeout)
+		reportStorm(t, lc, w, fmt.Sprintf("undrain %d/%d hosts", n, len(execs)), d, err, int(lc.ShardNum)*n/len(execs))
+	case "drainshards":
+		keys := []string{}
+		drained := map[string]bool{}
+		for i := int64(0); i < lc.ShardNum; i += 10 {
+			k := strconv.FormatInt(i, 10)
+			keys = append(keys, k)
+			drained[k] = true
+		}
+		require.NoError(t, lc.API.DrainShards(context.Background(), &types.DrainShardsRequest{Namespace: lc.Namespace, ShardKeys: keys}))
+		d, err := lc.waitConverged(t, drained, timeout)
+		reportStorm(t, lc, w, fmt.Sprintf("drain %d shards", len(keys)), d, err, 0)
+		w = lc.mark()
+		_, uerr := lc.API.UndrainShards(context.Background(), &types.UndrainShardsRequest{Namespace: lc.Namespace, ShardKeys: keys})
+		require.NoError(t, uerr)
+		d, err = lc.waitConverged(t, nil, timeout)
+		reportStorm(t, lc, w, fmt.Sprintf("undrain %d shards", len(keys)), d, err, 0)
+	case "none":
+		time.Sleep(envDur("WINDOW", 20*time.Second))
+		d, err := lc.waitConverged(t, nil, timeout)
+		reportStorm(t, lc, w, "none", d, err, 0)
+	case "kill+scaleup":
+		victims := execs[:n]
+		minimum := shardsOf(victims)
+		var wg sync.WaitGroup
+		for _, e := range victims {
+			wg.Go(e.kill)
+		}
+		wg.Wait()
+		lc.startExecutors(n)
+		d, err := lc.waitConverged(t, nil, timeout)
+		reportStorm(t, lc, w, fmt.Sprintf("kill %d and add %d of %d", n, n, len(execs)), d, err, minimum)
+	case "leader":
+		stopped := lc.stopLeaderServer(t)
+		d, err := lc.waitConverged(t, nil, timeout)
+		newLeader := lc.WaitForLeader(t)
+		reportStorm(t, lc, w, fmt.Sprintf("stop leader %d, new leader %d", stopped, newLeader), d, err, 0)
+	case "reset":
+		resp, rerr := lc.API.ForceResetNamespace(context.Background(), &types.ForceResetNamespaceRequest{Namespace: lc.Namespace})
+		require.NoError(t, rerr)
+		t.Logf("reset deleted %d keys", resp.DeletedKeys)
+		d, err := lc.waitConverged(t, nil, timeout)
+		reportStorm(t, lc, w, "reset", d, err, 0)
+	case "rolling":
+		// Replace every executor one at a time with a fresh ID, like a deploy.
+		gap := envDur("ROLL_GAP", time.Second)
+		minimum := 0
+		for _, e := range execs {
+			minimum += e.shards()
+			e.stopGracefully()
+			lc.startExecutors(1)
+			time.Sleep(gap)
+		}
+		d, err := lc.waitConverged(t, nil, timeout)
+		reportStorm(t, lc, w, fmt.Sprintf("rolling restart of %d, gap %s", len(execs), gap), d, err, minimum)
+	case "metadata":
+		// A tenth of the executors put a value that changes on every heartbeat in their metadata.
+		for _, e := range execs[:n] {
+			e.mu.Lock()
+			e.metadata = map[string]string{"load": "0"}
+			e.mu.Unlock()
+		}
+		stop := make(chan struct{})
+		go func() {
+			i := 0
+			for {
+				select {
+				case <-stop:
+					return
+				case <-time.After(lc.opts.HeartbeatInterval / 2):
+				}
+				i++
+				for _, e := range execs[:n] {
+					e.mu.Lock()
+					e.metadata = map[string]string{"load": strconv.Itoa(i)}
+					e.mu.Unlock()
+				}
+			}
+		}()
+		time.Sleep(envDur("WINDOW", 20*time.Second))
+		close(stop)
+		reportStorm(t, lc, w, fmt.Sprintf("changing metadata on %d/%d executors", n, len(execs)), 0, nil, 0)
+	case "bogusowner":
+		// Concurrent callers ask for a shard that does not exist.
+		var calls atomic.Int64
+		ctx, cancel := context.WithTimeout(context.Background(), envDur("WINDOW", 10*time.Second))
+		var wg sync.WaitGroup
+		for i := 0; i < envInt("CALLERS", 8); i++ {
+			wg.Go(func() {
+				for ctx.Err() == nil {
+					_, _ = lc.API.GetShardOwner(ctx, &types.GetShardOwnerRequest{Namespace: lc.Namespace, ShardKey: "does-not-exist"})
+					calls.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+		cancel()
+		fmt.Printf("bogus GetShardOwner calls=%d\n", calls.Load())
+		reportStorm(t, lc, w, fmt.Sprintf("bogus GetShardOwner x%d", calls.Load()), 0, nil, 0)
+	default:
+		t.Fatalf("unknown STORM %q", storm)
+	}
+}
+
+// TestLoadUnownedShardCalls asks a real executor client for shards it does not own.
+func TestLoadUnownedShardCalls(t *testing.T) {
+	requireLoad(t)
+	opts := loadOptsFromEnv()
+	lc := newLoadCluster(t, opts)
+	a := lc.StartExecutor(t, "host-a")
+	b := lc.StartExecutor(t, "host-b")
+	WaitFor(t, func() error {
+		if len(a.RunningShards())+len(b.RunningShards()) != int(lc.ShardNum) {
+			return fmt.Errorf("not all running")
+		}
+		return nil
+	})
+	time.Sleep(2 * time.Second)
+	owned := b.RunningShards()
+	for _, mode := range []string{"idle", "owned-by-other", "bogus-distinct"} {
+		var calls atomic.Int64
+		var seq atomic.Int64
+		w := lc.mark()
+		var ms0 runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&ms0)
+		ctx, cancel := context.WithTimeout(context.Background(), envDur("WINDOW", 10*time.Second))
+		var wg sync.WaitGroup
+		if mode != "idle" {
+			for i := 0; i < envInt("CALLERS", 8); i++ {
+				wg.Go(func() {
+					for ctx.Err() == nil {
+						var shardID string
+						if mode == "owned-by-other" {
+							shardID = owned[int(seq.Add(1))%len(owned)]
+						} else {
+							shardID = fmt.Sprintf("bogus-%d", seq.Add(1))
+						}
+						_, _ = a.client.GetShardProcess(ctx, shardID)
+						calls.Add(1)
+					}
+				})
+			}
+		}
+		<-ctx.Done()
+		wg.Wait()
+		cancel()
+		r := lc.since(w)
+		var ms1 runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&ms1)
+		hb := r.Ops["store Txn executorstore.(*executorStoreImpl).RecordHeartbeat"].Calls
+		fmt.Printf("UNOWNED mode=%s calls=%d heartbeatsRecorded=%d (%.0f/s) heapDelta=%.1fMB\n", mode, calls.Load(), hb, float64(hb)/r.Seconds, float64(int64(ms1.HeapAlloc)-int64(ms0.HeapAlloc))/1e6)
+		r.print(t, "unowned "+mode)
+	}
+}
+
+// TestLoadSoak runs a steady cluster for SOAK and samples growth every SAMPLE.
+func TestLoadSoak(t *testing.T) {
+	requireLoad(t)
+	lc, _ := setupConverged(t)
+	soak := envDur("SOAK", 10*time.Minute)
+	sample := envDur("SAMPLE", time.Minute)
+	start := lc.mark()
+	for elapsed := time.Duration(0); elapsed < soak; elapsed += sample {
+		w := lc.mark()
+		time.Sleep(sample)
+		r := lc.since(w)
+		var watchEv int64
+		for _, s := range r.Ops {
+			watchEv += s.WatchEvents
+		}
+		fmt.Printf("SOAK t=%s goroutines=%d heap=%.1fMB etcdDB=%.1fMB watchers=%.0f writes=%d moves=%d hb=%d hbErr=%d specMsgs=%d sdCPU=%.1fs\n",
+			elapsed+sample, r.Goroutines, r.HeapMB, r.Etcd["etcd_mvcc_db_total_size_in_bytes(abs)"]/1e6, r.Etcd["etcd_debugging_mvcc_watcher_total(abs)"],
+			r.AssignmentWrites, r.ShardMoves, r.Heartbeats, r.HBErrors, r.SpecMsgs, r.SDCPUSeconds)
+	}
+	lc.since(start).print(t, "soak total")
+}
