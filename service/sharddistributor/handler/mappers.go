@@ -13,6 +13,7 @@ func toTypesNamespaceExecutorState(executorID string, heartbeat store.HeartbeatS
 		Metadata:       heartbeat.Metadata,
 		AssignedShards: toTypesExecutorAssignedShards(assigned),
 		HostMetadata:   heartbeat.HostMetadata,
+		Tags:           heartbeat.Tags,
 	}
 }
 
