@@ -439,7 +439,8 @@ func (p *namespaceProcessor) emitPlanMetrics(
 }
 
 // writeAssignmentSteps writes the steps in order and returns the distribution they wrote. It stops at the
-// first failed write, and the writes before it stay.
+// first failed write, and the writes before it stay. Each write expects the assignment revision that the
+// write before it left, so it is rejected when anything else changed the assignments in between.
 func (p *namespaceProcessor) writeAssignmentSteps(
 	ctx context.Context,
 	namespaceState *store.NamespaceState,
@@ -448,13 +449,15 @@ func (p *namespaceProcessor) writeAssignmentSteps(
 	assignmentTime time.Time,
 ) (*assignment.Distribution, error) {
 	writtenDistribution := storedDistribution
+	expectedAssignmentRevision := namespaceState.AssignmentRevision
 	for _, step := range steps {
-		assignShardsRequest := p.buildAssignShardsRequest(namespaceState, storedDistribution, step, assignmentTime)
-		err := p.shardStore.AssignShards(ctx, p.namespaceCfg.Name, assignShardsRequest, p.election.Guard())
+		assignShardsRequest := p.buildAssignShardsRequest(namespaceState, storedDistribution, step, expectedAssignmentRevision, assignmentTime)
+		revisionAfterWrite, err := p.shardStore.AssignShards(ctx, p.namespaceCfg.Name, assignShardsRequest, p.election.Guard())
 		if err != nil {
 			return nil, fmt.Errorf("assign shards: %w", err)
 		}
 		writtenDistribution = step.distribution
+		expectedAssignmentRevision = revisionAfterWrite
 	}
 	return writtenDistribution, nil
 }
@@ -463,6 +466,7 @@ func (p *namespaceProcessor) buildAssignShardsRequest(
 	namespaceState *store.NamespaceState,
 	storedDistribution *assignment.Distribution,
 	step assignmentStep,
+	expectedAssignmentRevision int64,
 	assignmentTime time.Time,
 ) store.AssignShardsRequest {
 	assignedStates := make(map[string]store.AssignedState, len(step.executorsToWrite))
@@ -477,8 +481,9 @@ func (p *namespaceProcessor) buildAssignShardsRequest(
 	}
 
 	assignShardsRequest := store.AssignShardsRequest{
-		ShardAssignments:  assignedStates,
-		ExecutorsToDelete: step.executorsToDelete,
+		ShardAssignments:           assignedStates,
+		ExecutorsToDelete:          step.executorsToDelete,
+		ExpectedAssignmentRevision: expectedAssignmentRevision,
 	}
 	return assignShardsRequest
 }
