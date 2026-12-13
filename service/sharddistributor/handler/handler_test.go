@@ -567,6 +567,7 @@ func TestGetNamespaceState_successMultipleExecutors(t *testing.T) {
 				LastHeartbeat: now,
 				Metadata:      map[string]string{"ip": "127.0.0.1", "port": "1234"},
 				HostMetadata:  &types.HostMetadata{HostName: "host-1"},
+				Tags:          map[string]string{"zone": "zone-1"},
 			},
 			"executor2": {},
 		}}, nil)
@@ -586,6 +587,7 @@ func TestGetNamespaceState_successMultipleExecutors(t *testing.T) {
 	require.NotNil(t, e1)
 	require.Equal(t, types.ExecutorStatusACTIVE, e1.Status)
 	require.Equal(t, &types.HostMetadata{HostName: "host-1"}, e1.HostMetadata)
+	require.Equal(t, map[string]string{"zone": "zone-1"}, e1.Tags)
 	require.Len(t, e1.AssignedShards, 2)
 	shardKeys := make([]string, 0, len(e1.AssignedShards))
 	for _, sh := range e1.AssignedShards {

@@ -108,6 +108,7 @@ var (
 					{ShardKey: "a", AssignmentStatus: types.AssignmentStatusREADY, AssignedStateModRevision: 7},
 				},
 				HostMetadata: &types.HostMetadata{HostName: "host-1"},
+				Tags:         map[string]string{"zone": "zone-1"},
 			},
 		},
 	}
@@ -174,6 +175,7 @@ var (
 				{ShardKey: "a", AssignmentStatus: types.AssignmentStatusREADY, AssignedStateModRevision: 7},
 			},
 			HostMetadata: &types.HostMetadata{HostName: "host-1"},
+			Tags:         map[string]string{"zone": "zone-1"},
 		},
 	}
 	ShardDistributorListNamespacesRequest  = types.ListNamespacesRequest{}

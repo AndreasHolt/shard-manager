@@ -314,6 +314,8 @@ type NamespaceExecutorState struct {
 	Metadata       map[string]string
 	AssignedShards []*ExecutorAssignedShardState
 	HostMetadata   *HostMetadata
+	// Tags are identifying attributes of the executor, such as its zone.
+	Tags map[string]string
 }
 
 func (v *NamespaceExecutorState) GetExecutorID() (o string) {
@@ -354,6 +356,13 @@ func (v *NamespaceExecutorState) GetAssignedShards() (o []*ExecutorAssignedShard
 func (v *NamespaceExecutorState) GetHostMetadata() (o *HostMetadata) {
 	if v != nil {
 		return v.HostMetadata
+	}
+	return
+}
+
+func (v *NamespaceExecutorState) GetTags() (o map[string]string) {
+	if v != nil {
+		return v.Tags
 	}
 	return
 }

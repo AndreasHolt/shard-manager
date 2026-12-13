@@ -123,6 +123,8 @@ message NamespaceExecutorState {
   map<string, string> metadata = 4;
   repeated AssignedShardState assigned_shards = 5;
   HostMetadata host_metadata = 6;
+  // Identifying attributes of the executor, such as its zone.
+  map<string, string> tags = 7;
 }
 
 message AssignedShardState {

@@ -569,6 +569,7 @@ func fromShardDistributorNamespaceExecutorState(ex *types.NamespaceExecutorState
 		Metadata:       ex.GetMetadata(),
 		AssignedShards: assigned,
 		HostMetadata:   fromShardDistributorHostMetadata(ex.GetHostMetadata()),
+		Tags:           ex.GetTags(),
 	}
 }
 
@@ -620,6 +621,7 @@ func toShardDistributorNamespaceExecutorState(ex *sharddistributorv1.NamespaceEx
 		Metadata:       ex.GetMetadata(),
 		AssignedShards: assigned,
 		HostMetadata:   toShardDistributorHostMetadata(ex.GetHostMetadata()),
+		Tags:           ex.GetTags(),
 	}
 }
 
