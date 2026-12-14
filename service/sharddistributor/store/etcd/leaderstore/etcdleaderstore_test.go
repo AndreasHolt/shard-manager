@@ -100,7 +100,7 @@ func TestResignRevokesLeaseAfterFailedCommit(t *testing.T) {
 }
 
 func TestGuardRejectsElectionWithoutTerm(t *testing.T) {
-	_, err := (&election{}).Guard()(failingTxn{})
+	_, err := (&election{}).Guard()()
 	assert.Error(t, err)
 }
 
@@ -122,9 +122,13 @@ func (tc *testCluster) newElection(ctx context.Context, t *testing.T) store.Elec
 }
 
 func (tc *testCluster) guardedPut(ctx context.Context, t *testing.T, guard store.GuardFunc) bool {
-	txn, err := guard(tc.client.Txn(ctx))
+	conditions, err := guard()
 	require.NoError(t, err)
-	resp, err := txn.(clientv3.Txn).Then(clientv3.OpPut(tc.storeConfig.Prefix+"/data", "value")).Commit()
+	cmps := make([]clientv3.Cmp, 0, len(conditions))
+	for _, condition := range conditions {
+		cmps = append(cmps, condition.(clientv3.Cmp))
+	}
+	resp, err := tc.client.Txn(ctx).If(cmps...).Then(clientv3.OpPut(tc.storeConfig.Prefix+"/data", "value")).Commit()
 	require.NoError(t, err)
 	return resp.Succeeded
 }

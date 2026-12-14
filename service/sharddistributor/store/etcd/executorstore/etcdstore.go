@@ -211,6 +211,7 @@ func (s *executorStoreImpl) GetState(ctx context.Context, namespace string) (*st
 		clientv3.OpGet(etcdkeys.BuildExecutorsPrefix(s.prefix, namespace), clientv3.WithPrefix()),
 		clientv3.OpGet(etcdkeys.BuildDrainedShardsPrefix(s.prefix, namespace), clientv3.WithPrefix()),
 		clientv3.OpGet(etcdkeys.BuildDrainedHostsPrefix(s.prefix, namespace), clientv3.WithPrefix()),
+		clientv3.OpGet(etcdkeys.BuildOwnershipVersionKey(s.prefix, namespace)),
 	)
 	roundTripStart := s.timeSource.Now()
 	txnResp, err := txn.Commit()
@@ -218,8 +219,8 @@ func (s *executorStoreImpl) GetState(ctx context.Context, namespace string) (*st
 	if err != nil {
 		return nil, fmt.Errorf("get namespace state: %w", err)
 	}
-	if len(txnResp.Responses) != 3 {
-		return nil, fmt.Errorf("get namespace state: expected 3 responses, got %d", len(txnResp.Responses))
+	if len(txnResp.Responses) != 4 {
+		return nil, fmt.Errorf("get namespace state: expected 4 responses, got %d", len(txnResp.Responses))
 	}
 
 	parseStart := s.timeSource.Now()
@@ -249,9 +250,10 @@ func (s *executorStoreImpl) GetState(ctx context.Context, namespace string) (*st
 			DrainedShards:    s.parseDrainedShardKVs(namespace, txnResp.Responses[1].GetResponseRange().Kvs),
 			Revision:         txnResp.Header.Revision,
 		},
-		Executors:    heartbeatStates,
-		ShardStats:   shardStats,
-		DrainedHosts: s.parseDrainedHostKVs(namespace, txnResp.Responses[2].GetResponseRange().Kvs),
+		Executors:        heartbeatStates,
+		ShardStats:       shardStats,
+		DrainedHosts:     s.parseDrainedHostKVs(namespace, txnResp.Responses[2].GetResponseRange().Kvs),
+		OwnershipVersion: ownershipVersion(txnResp.Responses[3].GetResponseRange().Kvs),
 	}, nil
 }
 
@@ -395,19 +397,20 @@ func (s *executorStoreImpl) valueEncoder() *common.ExecutorValueEncoder {
 	return s.jsonEncoder
 }
 
-// MaxAssignShardsExecutors leaves room for the leadership guard and the assignment version next to
-// the one operation each executor takes, so an AssignShards request fits in one etcd transaction.
+// MaxAssignShardsExecutors leaves room for the leadership guard and the assignment and ownership
+// versions next to the one operation each executor takes, so an AssignShards request fits in one
+// etcd transaction.
 func (s *executorStoreImpl) MaxAssignShardsExecutors() int {
-	return s.cfg.MaxEtcdTxnOps() - guardOpOverhead - 1
+	return s.cfg.MaxEtcdTxnOps() - guardOpOverhead - 2
 }
 
-func (s *executorStoreImpl) AssignShards(ctx context.Context, namespace string, request store.AssignShardsRequest, guard store.GuardFunc) error {
+func (s *executorStoreImpl) AssignShards(ctx context.Context, namespace string, request store.AssignShardsRequest, guard store.GuardFunc) (store.OwnershipVersion, error) {
 	numExecutors := len(request.ExecutorsToDelete) + len(request.ShardAssignments)
 	if maxExecutors := s.MaxAssignShardsExecutors(); numExecutors > maxExecutors {
-		return fmt.Errorf("%w: %d executors, at most %d", store.ErrTooManyAssignmentChanges, numExecutors, maxExecutors)
+		return 0, fmt.Errorf("%w: %d executors, at most %d", store.ErrTooManyAssignmentChanges, numExecutors, maxExecutors)
 	}
 
-	ops := make([]clientv3.Op, 0, numExecutors+1)
+	ops := make([]clientv3.Op, 0, numExecutors+2)
 
 	for _, executorID := range request.ExecutorsToDelete {
 		executorIDPrefix := etcdkeys.BuildExecutorIDPrefix(s.prefix, namespace, executorID)
@@ -418,30 +421,56 @@ func (s *executorStoreImpl) AssignShards(ctx context.Context, namespace string, 
 	for executorID, assignedState := range request.ShardAssignments {
 		encodedState, err := encoder.EncodeAssignedState(&assignedState)
 		if err != nil {
-			return fmt.Errorf("encode assigned shards for executor %s: %w", executorID, err)
+			return 0, fmt.Errorf("encode assigned shards for executor %s: %w", executorID, err)
 		}
 		assignedStateKey := etcdkeys.BuildExecutorKey(s.prefix, namespace, executorID, etcdkeys.ExecutorAssignedStateKey)
 		ops = append(ops, clientv3.OpPut(assignedStateKey, string(encodedState)))
 	}
 
 	if len(ops) == 0 {
-		return nil
+		return request.ExpectedVersion, nil
 	}
-	ops = append(ops, s.touchAssignmentVersion(namespace))
-	txnResp, err := s.commitTxn(ctx, ops, guard)
+	ops = append(ops, s.touchAssignmentVersion(namespace), s.touchOwnershipVersion(namespace))
+
+	// The write was computed from the ownership at ExpectedVersion. Landing on any other ownership,
+	// such as after a newer write of the same leader, could leave a shard with two owners.
+	ownershipVersionKey := etcdkeys.BuildOwnershipVersionKey(s.prefix, namespace)
+	txn, err := s.guardedTxn(ctx, guard, clientv3.Compare(clientv3.ModRevision(ownershipVersionKey), "=", int64(request.ExpectedVersion)))
 	if err != nil {
-		return fmt.Errorf("commit shard assignments transaction: %w", err)
+		return 0, fmt.Errorf("commit shard assignments transaction: %w", err)
+	}
+	txnResp, err := txn.Then(ops...).Else(clientv3.OpGet(ownershipVersionKey)).Commit()
+	if err != nil {
+		return 0, fmt.Errorf("commit shard assignments transaction: %w", err)
 	}
 	if !txnResp.Succeeded {
-		return fmt.Errorf("%w: transaction failed, leadership may have changed", store.ErrVersionConflict)
+		if stored := ownershipVersion(txnResp.Responses[0].GetResponseRange().Kvs); stored != request.ExpectedVersion {
+			return 0, fmt.Errorf("%w: expected version %d, stored %d", store.ErrOwnershipChanged, request.ExpectedVersion, stored)
+		}
+		return 0, fmt.Errorf("%w: transaction failed, leadership may have changed", store.ErrVersionConflict)
 	}
-	return nil
+	return store.OwnershipVersion(txnResp.Header.Revision), nil
+}
+
+// ownershipVersion returns the ownership version stored in the result of reading its key, which is
+// missing until the first write.
+func ownershipVersion(kvs []*mvccpb.KeyValue) store.OwnershipVersion {
+	if len(kvs) == 0 {
+		return 0
+	}
+	return store.OwnershipVersion(kvs[0].ModRevision)
 }
 
 // touchAssignmentVersion moves the assignment version when committed with a change spectators can see.
 // Only the mod revision is read, and the empty JSON object leaves room to add fields without a migration.
 func (s *executorStoreImpl) touchAssignmentVersion(namespace string) clientv3.Op {
 	return clientv3.OpPut(etcdkeys.BuildAssignmentVersionKey(s.prefix, namespace), "{}")
+}
+
+// touchOwnershipVersion moves the ownership version when committed with a change to which executor
+// owns which shard. Like the assignment version, only its mod revision is read.
+func (s *executorStoreImpl) touchOwnershipVersion(namespace string) clientv3.Op {
+	return clientv3.OpPut(etcdkeys.BuildOwnershipVersionKey(s.prefix, namespace), "{}")
 }
 
 // commitInBatchesTouchingVersion commits ops in batches and moves the assignment version in each batch, for writes that spectators must notice.
@@ -488,16 +517,30 @@ func (s *executorStoreImpl) commitInBatches(ctx context.Context, ops []clientv3.
 
 // commitTxn commits ops in one guarded transaction. The caller checks whether the guard held.
 func (s *executorStoreImpl) commitTxn(ctx context.Context, ops []clientv3.Op, guard store.GuardFunc) (*clientv3.TxnResponse, error) {
-	guardedTxn, err := guard(s.client.Txn(ctx))
+	txn, err := s.guardedTxn(ctx, guard)
+	if err != nil {
+		return nil, err
+	}
+	return txn.Then(ops...).Commit()
+}
+
+// guardedTxn starts a transaction conditioned on the guard's conditions and on cmps together,
+// because an etcd transaction takes a single If.
+func (s *executorStoreImpl) guardedTxn(ctx context.Context, guard store.GuardFunc, cmps ...clientv3.Cmp) (clientv3.Txn, error) {
+	conditions, err := guard()
 	if err != nil {
 		return nil, fmt.Errorf("apply transaction guard: %w", err)
 	}
-	etcdGuardedTxn, ok := guardedTxn.(clientv3.Txn)
-	if !ok {
-		return nil, fmt.Errorf("guard function returned invalid transaction type")
+	allCmps := make([]clientv3.Cmp, 0, len(conditions)+len(cmps))
+	for _, condition := range conditions {
+		cmp, ok := condition.(clientv3.Cmp)
+		if !ok {
+			return nil, fmt.Errorf("apply transaction guard: condition of type %T is not an etcd compare", condition)
+		}
+		allCmps = append(allCmps, cmp)
 	}
-
-	return etcdGuardedTxn.Then(ops...).Commit()
+	allCmps = append(allCmps, cmps...)
+	return s.client.Txn(ctx).If(allCmps...), nil
 }
 
 // deletedIDs returns the IDs whose delete ops actually removed a key.
@@ -532,7 +575,8 @@ func (s *executorStoreImpl) DeleteExecutors(ctx context.Context, namespace strin
 		ops = append(ops, clientv3.OpDelete(executorIDPrefix, clientv3.WithPrefix()))
 	}
 
-	if _, err := s.commitInBatchesTouchingVersion(ctx, namespace, ops, guard); err != nil {
+	// Deleting an executor deletes its assigned state, so it changes ownership too.
+	if _, err := s.commitInBatches(ctx, ops, guard, s.touchAssignmentVersion(namespace), s.touchOwnershipVersion(namespace)); err != nil {
 		return fmt.Errorf("delete executors: %w", err)
 	}
 	return nil
@@ -615,12 +659,13 @@ func (s *executorStoreImpl) DeleteShardStats(ctx context.Context, namespace stri
 // It is intentionally NOT guarded by leadership: any concurrent leader write
 // will subsequently fail its own leadership-key revision check, which is the
 // desired behaviour.
-// The assignment version is touched in the same transaction, so the reset moves it forward.
+// The assignment and ownership versions are touched in the same transaction, so the reset moves them forward.
 func (s *executorStoreImpl) ResetNamespace(ctx context.Context, namespace string) (int64, error) {
 	prefix := etcdkeys.BuildNamespacePrefix(s.prefix, namespace)
 	resp, err := s.client.Txn(ctx).Then(
 		clientv3.OpDelete(prefix, clientv3.WithPrefix()),
 		s.touchAssignmentVersion(namespace),
+		s.touchOwnershipVersion(namespace),
 	).Commit()
 	if err != nil {
 		return 0, fmt.Errorf("delete namespace prefix %q: %w", prefix, err)

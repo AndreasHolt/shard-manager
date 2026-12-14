@@ -16,30 +16,6 @@ import (
 	gomock "go.uber.org/mock/gomock"
 )
 
-// MockTxn is a mock of Txn interface.
-type MockTxn struct {
-	ctrl     *gomock.Controller
-	recorder *MockTxnMockRecorder
-	isgomock struct{}
-}
-
-// MockTxnMockRecorder is the mock recorder for MockTxn.
-type MockTxnMockRecorder struct {
-	mock *MockTxn
-}
-
-// NewMockTxn creates a new mock instance.
-func NewMockTxn(ctrl *gomock.Controller) *MockTxn {
-	mock := &MockTxn{ctrl: ctrl}
-	mock.recorder = &MockTxnMockRecorder{mock}
-	return mock
-}
-
-// EXPECT returns an object that allows the caller to indicate expected use.
-func (m *MockTxn) EXPECT() *MockTxnMockRecorder {
-	return m.recorder
-}
-
 // MockStore is a mock of Store interface.
 type MockStore struct {
 	ctrl     *gomock.Controller
@@ -79,11 +55,12 @@ func (mr *MockStoreMockRecorder) AssignRanges(ctx, namespace, request, guard any
 }
 
 // AssignShards mocks base method.
-func (m *MockStore) AssignShards(ctx context.Context, namespace string, request AssignShardsRequest, guard GuardFunc) error {
+func (m *MockStore) AssignShards(ctx context.Context, namespace string, request AssignShardsRequest, guard GuardFunc) (OwnershipVersion, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "AssignShards", ctx, namespace, request, guard)
-	ret0, _ := ret[0].(error)
-	return ret0
+	ret0, _ := ret[0].(OwnershipVersion)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
 }
 
 // AssignShards indicates an expected call of AssignShards.
