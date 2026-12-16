@@ -117,6 +117,7 @@ func FromShardDistributorExecutorHeartbeatRequest(t *types.ExecutorHeartbeatRequ
 		RangeLoadReports:   rangeLoadReports,
 		Metadata:           t.GetMetadata(),
 		HostMetadata:       fromShardDistributorHostMetadata(t.GetHostMetadata()),
+		Tags:               t.GetTags(),
 	}
 }
 
@@ -137,6 +138,7 @@ func ToShardDistributorExecutorHeartbeatRequest(t *sharddistributorv1.HeartbeatR
 		RangeLoadReports:   rangeLoadReports,
 		Metadata:           t.GetMetadata(),
 		HostMetadata:       toShardDistributorHostMetadata(t.GetHostMetadata()),
+		Tags:               t.GetTags(),
 	}
 }
 
@@ -414,6 +416,7 @@ func FromShardDistributorWatchNamespaceStateResponse(t *types.WatchNamespaceStat
 		DrainedShardKeys:   t.GetDrainedShardKeys(),
 		AssignmentRevision: t.GetAssignmentRevision(),
 		RangeAssignments:   rangeAssignments,
+		ShardNum:           t.GetShardNum(),
 	}
 }
 
@@ -450,6 +453,7 @@ func ToShardDistributorWatchNamespaceStateResponse(t *sharddistributorv1.WatchNa
 		DrainedShardKeys:   t.GetDrainedShardKeys(),
 		AssignmentRevision: t.GetAssignmentRevision(),
 		RangeAssignments:   rangeAssignments,
+		ShardNum:           t.GetShardNum(),
 	}
 }
 

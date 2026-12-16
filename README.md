@@ -1,5 +1,6 @@
 # Shard Manager
 [![Build Status](https://github.com/cadence-workflow/shard-manager/actions/workflows/ci-checks.yml/badge.svg)](https://github.com/cadence-workflow/shard-manager/actions/workflows/ci-checks.yml)
+[![Coverage](https://codecov.io/gh/cadence-workflow/shard-manager/branch/master/graph/badge.svg)](https://app.codecov.io/gh/cadence-workflow/shard-manager)
 [![Slack Status](https://img.shields.io/badge/slack-join_chat-white.svg?logo=slack&style=social)](https://communityinviter.com/apps/cloud-native/cncf)
 [![License](https://img.shields.io/github/license/cadence-workflow/shard-manager.svg)](http://www.apache.org/licenses/LICENSE-2.0)
 
@@ -20,7 +21,9 @@ distributed across the executors of that namespace.
 
 Rebalancing is pluggable per namespace via the `naive` or `greedy` load balancer,
 tunable through dynamic config. See [Greedy load balancing](docs/greedy-load-balancing.md)
-for setup, configuration, tuning, and trade-offs.
+for setup, configuration, tuning, and trade-offs. See
+[Architecture overview](docs/architecture-overview.md) for how Shard Manager, the
+executor and spectator clients, and etcd fit together.
 
 ## Getting Started
 

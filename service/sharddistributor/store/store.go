@@ -22,8 +22,7 @@ var (
 	// ErrVersionConflict is an error that is returned if during operations some precondition failed.
 	ErrVersionConflict = fmt.Errorf("version conflict")
 
-	// ErrTooManyAssignmentChanges is returned by AssignShards for a request that writes and deletes
-	// more executors than MaxAssignShardsExecutors allows.
+	// ErrTooManyAssignmentChanges is returned for a write that exceeds MaxAssignShardsExecutors.
 	ErrTooManyAssignmentChanges = fmt.Errorf("too many assignment changes")
 
 	// ErrExecutorNotRunning is an error that is returned when shard is attempted to be assigned to a not running executor.
@@ -82,8 +81,8 @@ type Store interface {
 	SubscribeToExecutorStatusChanges(ctx context.Context, namespace string) (<-chan int64, error)
 
 	// SubscribeToNamespaceChanges signals when executor assignments, executor metadata,
-	// or the drained shard set change. Sends are coalesced; unchanged rewrites are ignored.
-	// The channel is closed when the store stops.
+	// the drained shard set, or the range cover change. Sends are coalesced, and unchanged
+	// rewrites are ignored. The channel is closed when the store stops.
 	SubscribeToNamespaceChanges(namespace string) (<-chan struct{}, error)
 	DeleteExecutors(ctx context.Context, namespace string, executorIDs []string, guard GuardFunc) error
 

@@ -36,6 +36,10 @@ type Client interface {
 
 type ExecutorMetadata map[string]string
 
+type ExecutorTags map[string]string
+
+type Hostname string
+
 type ShardReport struct {
 	ShardLoad float64
 	Status    types.ShardStatus
@@ -45,7 +49,6 @@ type ShardProcessor interface {
 	Start(ctx context.Context) error
 	Stop()
 	GetShardReport() ShardReport
-	SetShardStatus(types.ShardStatus)
 }
 
 type ShardProcessorFactory[SP ShardProcessor] interface {
@@ -100,6 +103,14 @@ type Params[SP ShardProcessor] struct {
 	Metadata              ExecutorMetadata                 `optional:"true"`
 	DrainObserver         clientcommon.DrainSignalObserver `optional:"true"`
 
+	// Hostname is the name this executor reports as its host
+	// When empty it is set to os.Hostname
+	Hostname Hostname `optional:"true"`
+
+	// Tags are identifying attributes of the executor, such as its zone.
+	// They are fixed when the executor is created.
+	Tags ExecutorTags `optional:"true"`
+
 	// Enabled gates whether the executor heartbeats to the shard distributor.
 	// It is consulted on every heartbeat tick so callers can roll the executor
 	// in and out at runtime (e.g. a percentage-based onboarding guard). When
@@ -149,13 +160,12 @@ func newExecutorWithConfig[SP ShardProcessor](params Params[SP], namespaceConfig
 		return nil, fmt.Errorf("create shard distributor executor client: %w", err)
 	}
 
-	rawHostname, err := os.Hostname()
+	sanitizedHostname, err := resolveHostname(params.Hostname)
 	if err != nil {
-		return nil, fmt.Errorf("get hostname: %w", err)
+		return nil, err
 	}
 
 	uniqueID := uuid.New().String()
-	sanitizedHostname := hostname.Normalize(rawHostname)
 	executorID := buildExecutorID(sanitizedHostname, uniqueID)
 
 	metricsScope := params.MetricsScope.Tagged(map[string]string{
@@ -178,11 +188,9 @@ func newExecutorWithConfig[SP ShardProcessor](params Params[SP], namespaceConfig
 		logger:                params.Logger,
 		shardProcessorFactory: params.ShardProcessorFactory,
 		heartBeatInterval:     namespaceConfig.HeartBeatInterval,
-		ttlShard:              namespaceConfig.TTLShard,
 		namespace:             namespaceConfig.Namespace,
 		executorID:            executorID,
 		timeSource:            params.TimeSource,
-		stopC:                 make(chan struct{}),
 		metrics:               metricsScope,
 		metadata: syncExecutorMetadata{
 			data: params.Metadata,
@@ -196,12 +204,24 @@ func newExecutorWithConfig[SP ShardProcessor](params Params[SP], namespaceConfig
 		namespaceConfig.Namespace,
 		executorID,
 		sanitizedHostname,
+		params.Tags,
 		executor,
 		hostMetricsScope,
 		namespaceConfig.HeartBeatInterval,
 	)
 
 	return executor, nil
+}
+
+func resolveHostname(name Hostname) (string, error) {
+	if name != "" {
+		return hostname.Normalize(string(name)), nil
+	}
+	raw, err := os.Hostname()
+	if err != nil {
+		return "", fmt.Errorf("get hostname: %w", err)
+	}
+	return hostname.Normalize(raw), nil
 }
 
 func buildExecutorID(normalizedHostname, uniqueID string) string {

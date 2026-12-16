@@ -43,6 +43,9 @@ var (
 		HostMetadata: &types.HostMetadata{
 			HostName: "host-name",
 		},
+		Tags: map[string]string{
+			"zone": "zone-1",
+		},
 	}
 	namespaceRangeAssignments = []*types.RangeAssignment{
 		rangeAssignment("range-1", "executor-1", 0x00, 0x40),
@@ -80,6 +83,7 @@ var (
 		DrainedShardKeys:   []string{"shard-4", "shard-5"},
 		AssignmentRevision: 5,
 		RangeAssignments:   namespaceRangeAssignments,
+		ShardNum:           8,
 	}
 	ShardDistributorGetNamespaceStateIfNewerRequest = types.GetNamespaceStateIfNewerRequest{
 		Namespace:          "namespace",

@@ -11,7 +11,7 @@ import (
 
 func TestListAllProductionKeys(t *testing.T) {
 	keys := ListAllProductionKeys()
-	require.Len(t, keys, 13)
+	require.Len(t, keys, 12)
 	for _, key := range keys {
 		assert.Contains(t, strings.ToLower(key.String()), "sharddistributor")
 	}
@@ -76,7 +76,7 @@ func TestShardDistributorKeys(t *testing.T) {
 			name:         "max etcd transaction operations",
 			key:          ShardDistributorMaxEtcdTxnOps,
 			keyName:      "shardDistributor.maxEtcdTxnOps",
-			defaultValue: 128,
+			defaultValue: 64,
 		},
 		{
 			name:         "write executor values as protobuf",

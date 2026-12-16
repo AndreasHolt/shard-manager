@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/uber-go/tally"
 	"go.uber.org/goleak"
 	"go.uber.org/mock/gomock"
@@ -85,7 +86,6 @@ func newTestExecutor(
 		shardProcessorFactory: factory,
 		namespace:             "test-namespace",
 		executorID:            "test-executor-id",
-		stopC:                 make(chan struct{}),
 		heartBeatInterval:     10 * time.Second,
 		managedProcessors:     syncgeneric.Map[string, *managedProcessor[*MockShardProcessor]]{},
 		timeSource:            timeSource,
@@ -96,6 +96,7 @@ func newTestExecutor(
 		"test-namespace",
 		"test-executor-id",
 		"test-hostname",
+		nil,
 		executor,
 		tally.NoopScope,
 		executor.heartBeatInterval,
@@ -268,28 +269,31 @@ func TestHeartBeatLoop_ShardAssignmentChange(t *testing.T) {
 	assert.False(t, ok)
 }
 
-func TestHeartbeatLoop_StopSignalSendsDrainingHeartbeat(t *testing.T) {
-	defer goleak.VerifyNone(t)
-
+func TestHeartbeat_NoShardsAssigned_StopsRunningShards(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	mockShardDistributorClient := sharddistributorexecutor.NewMockClient(ctrl)
-	expectDrainingHeartbeat(t, mockShardDistributorClient)
 
-	mockTimeSource := clock.NewMockedTimeSource()
+	runningShardID := "test-shard-id1"
+	shardStopped := make(chan struct{})
+	shardProcessor := NewMockShardProcessor(ctrl)
+	shardProcessor.EXPECT().GetShardReport().Return(ShardReport{Status: types.ShardStatusREADY})
+	shardProcessor.EXPECT().Stop().Do(func() { close(shardStopped) })
 
-	executor := newTestExecutor(mockShardDistributorClient, nil, mockTimeSource)
+	// Over gRPC, a response for an executor with no shards carries no assignments.
+	heartbeatResponse := &types.ExecutorHeartbeatResponse{}
+	shardDistributorClient := sharddistributorexecutor.NewMockClient(ctrl)
+	shardDistributorClient.EXPECT().
+		Heartbeat(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(heartbeatResponse, nil)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	executor := newTestExecutor(shardDistributorClient, nil, nil)
+	executor.managedProcessors.Store(runningShardID, newManagedProcessor(shardProcessor, processorStateStarted))
 
-	done := make(chan struct{})
-	go func() {
-		executor.heartbeatloop(ctx)
-		close(done)
-	}()
+	err := executor.heartbeatAndUpdateAssignment(context.Background(), "")
+	require.NoError(t, err)
 
-	close(executor.stopC)
-	<-done
+	runningShards := executor.GetShardStatusReports()
+	require.Empty(t, runningShards)
+	<-shardStopped
 }
 
 func TestHeartbeatLoop_ContextCancelSendsDrainingHeartbeat(t *testing.T) {
@@ -676,198 +680,6 @@ func TestExecutorMetadata_EmptyMap(t *testing.T) {
 	assert.Empty(t, result)
 }
 
-func TestShardCleanupLoop(t *testing.T) {
-	tests := []struct {
-		name                  string
-		ttlShard              time.Duration
-		enabled               bool
-		setupProcessors       func(executor *executorImpl[*MockShardProcessor], ctrl *gomock.Controller) []*MockShardProcessor
-		advanceTime           time.Duration
-		expectedShardsDeleted []string
-		expectedShardsKept    []string
-	}{
-		{
-			name:     "cleanup loop does not run when ttlShard is zero",
-			ttlShard: 0,
-			enabled:  true,
-			setupProcessors: func(executor *executorImpl[*MockShardProcessor], ctrl *gomock.Controller) []*MockShardProcessor {
-				processor := NewMockShardProcessor(ctrl)
-				executor.managedProcessors.Store("shard-1", newManagedProcessor(processor, processorStateStarted))
-				executor.processorsToLastUse.Store("shard-1", executor.timeSource.Now())
-				return []*MockShardProcessor{processor}
-			},
-			advanceTime:           10 * time.Second,
-			expectedShardsDeleted: []string{},
-			expectedShardsKept:    []string{"shard-1"},
-		},
-		{
-			name:     "cleanup loop does not run when ttlShard is negative",
-			ttlShard: -1 * time.Second,
-			enabled:  true,
-			setupProcessors: func(executor *executorImpl[*MockShardProcessor], ctrl *gomock.Controller) []*MockShardProcessor {
-				processor := NewMockShardProcessor(ctrl)
-				executor.managedProcessors.Store("shard-1", newManagedProcessor(processor, processorStateStarted))
-				executor.processorsToLastUse.Store("shard-1", executor.timeSource.Now())
-				return []*MockShardProcessor{processor}
-			},
-			advanceTime:           10 * time.Second,
-			expectedShardsDeleted: []string{},
-			expectedShardsKept:    []string{"shard-1"},
-		},
-		{
-			name:     "cleanup does not remove non-expired shard",
-			ttlShard: 10 * time.Second,
-			enabled:  false,
-			setupProcessors: func(executor *executorImpl[*MockShardProcessor], ctrl *gomock.Controller) []*MockShardProcessor {
-				processor := NewMockShardProcessor(ctrl)
-				executor.managedProcessors.Store("shard-1", newManagedProcessor(processor, processorStateStarted))
-				executor.processorsToLastUse.Store("shard-1", executor.timeSource.Now())
-				return []*MockShardProcessor{processor}
-			},
-			advanceTime:           5 * time.Second,
-			expectedShardsDeleted: []string{},
-			expectedShardsKept:    []string{"shard-1"},
-		},
-		{
-			name:     "cleanup sets shard status to DONE and removes from processorsToLastUse when enabled",
-			ttlShard: 5 * time.Second,
-			enabled:  true,
-			setupProcessors: func(executor *executorImpl[*MockShardProcessor], ctrl *gomock.Controller) []*MockShardProcessor {
-				processor := NewMockShardProcessor(ctrl)
-				processor.EXPECT().SetShardStatus(types.ShardStatusDONE)
-				executor.managedProcessors.Store("shard-1", newManagedProcessor(processor, processorStateStarted))
-				executor.processorsToLastUse.Store("shard-1", executor.timeSource.Now())
-				return []*MockShardProcessor{processor}
-			},
-			advanceTime:           6 * time.Second,
-			expectedShardsDeleted: []string{}, // Shard is removed from processorsToLastUse but kept in managedProcessors
-			expectedShardsKept:    []string{"shard-1"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			defer goleak.VerifyNone(t)
-
-			ctrl := gomock.NewController(t)
-
-			mockTimeSource := clock.NewMockedTimeSource()
-			executor := newTestExecutor(nil, nil, mockTimeSource)
-			executor.ttlShard = tt.ttlShard
-			executor.enabled = func() bool { return tt.enabled }
-
-			// Setup processors
-			tt.setupProcessors(executor, ctrl)
-
-			// Start the executor
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			var wg sync.WaitGroup
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				executor.shardCleanUpLoop(ctx)
-			}()
-
-			// For invalid ttlShard, the loop returns immediately
-			if tt.ttlShard <= 0 {
-				cancel()
-				wg.Wait()
-			} else {
-				// Wait for timer to be set
-				mockTimeSource.BlockUntil(1)
-
-				// Advance time to trigger cleanup
-				mockTimeSource.Advance(tt.advanceTime)
-
-				// Stop the loop before waiting for next timer
-				cancel()
-				wg.Wait()
-				// Wait for async stop goroutines (fired by stopManagerProcessor) to complete
-				time.Sleep(10 * time.Millisecond)
-			}
-
-			// Verify expected shards are deleted
-			for _, shardID := range tt.expectedShardsDeleted {
-				_, ok := executor.managedProcessors.Load(shardID)
-				assert.False(t, ok, "shard %s should be deleted", shardID)
-
-				_, ok = executor.processorsToLastUse.Load(shardID)
-				assert.False(t, ok, "shard %s should be removed from processorsToLastUse", shardID)
-			}
-
-			// Verify expected shards are kept
-			for _, shardID := range tt.expectedShardsKept {
-				_, ok := executor.managedProcessors.Load(shardID)
-				assert.True(t, ok, "shard %s should be kept", shardID)
-			}
-		})
-	}
-}
-
-func TestShardCleanupLoop_StopsOnContextCancel(t *testing.T) {
-	defer goleak.VerifyNone(t)
-
-	ctrl := gomock.NewController(t)
-
-	mockTimeSource := clock.NewMockedTimeSource()
-	executor := newTestExecutor(nil, nil, mockTimeSource)
-	executor.ttlShard = 10 * time.Second
-
-	processor := NewMockShardProcessor(ctrl)
-	executor.managedProcessors.Store("shard-1", newManagedProcessor(processor, processorStateStarted))
-	executor.processorsToLastUse.Store("shard-1", executor.timeSource.Now())
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	done := make(chan struct{})
-	go func() {
-		executor.shardCleanUpLoop(ctx)
-		close(done)
-	}()
-
-	// Wait for timer
-	mockTimeSource.BlockUntil(1)
-
-	// Cancel context
-	cancel()
-
-	// Wait for loop to exit
-	<-done
-}
-
-func TestShardCleanupLoop_StopsOnStopChannel(t *testing.T) {
-	defer goleak.VerifyNone(t)
-
-	ctrl := gomock.NewController(t)
-
-	mockTimeSource := clock.NewMockedTimeSource()
-	executor := newTestExecutor(nil, nil, mockTimeSource)
-	executor.ttlShard = 10 * time.Second
-
-	processor := NewMockShardProcessor(ctrl)
-	executor.managedProcessors.Store("shard-1", newManagedProcessor(processor, processorStateStarted))
-	executor.processorsToLastUse.Store("shard-1", executor.timeSource.Now())
-
-	ctx := context.Background()
-
-	done := make(chan struct{})
-	go func() {
-		executor.shardCleanUpLoop(ctx)
-		close(done)
-	}()
-
-	// Wait for timer
-	mockTimeSource.BlockUntil(1)
-
-	// Close stop channel
-	close(executor.stopC)
-
-	// Wait for loop to exit
-	<-done
-}
-
 func TestHeartbeatLoop_DrainSignal(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -1073,33 +885,6 @@ func TestHeartbeatLoop_DrainSignal(t *testing.T) {
 
 				// Cancel while waiting for undrain #2
 				cancel()
-				<-done
-			},
-		},
-		{
-			name: "drain then executor stops",
-			setup: func(
-				t *testing.T,
-				ctrl *gomock.Controller,
-				executor *executorImpl[*MockShardProcessor],
-				observer *closeDrainObserver,
-				mockTimeSource clock.MockedTimeSource,
-				mockClient *sharddistributorexecutor.MockClient,
-			) {
-				expectDrainingHeartbeat(t, mockClient)
-
-				done := make(chan struct{})
-				go func() {
-					executor.heartbeatloop(context.Background())
-					close(done)
-				}()
-
-				mockTimeSource.BlockUntil(1)
-
-				observer.SignalDrain()
-				time.Sleep(50 * time.Millisecond)
-
-				close(executor.stopC)
 				<-done
 			},
 		},

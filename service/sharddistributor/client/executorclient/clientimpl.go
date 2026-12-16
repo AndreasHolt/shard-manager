@@ -95,11 +95,9 @@ type executorImpl[SP ShardProcessor] struct {
 	shardProcessorFactory ShardProcessorFactory[SP]
 	namespace             string
 	executorID            string
-	stopC                 chan struct{}
+	cancel                context.CancelFunc
 	heartBeatInterval     time.Duration
-	ttlShard              time.Duration
 	managedProcessors     syncgeneric.Map[string, *managedProcessor[SP]]
-	processorsToLastUse   syncgeneric.Map[string, time.Time]
 	timeSource            clock.TimeSource
 	processLoopWG         sync.WaitGroup
 	assignmentMutex       sync.Mutex
@@ -112,50 +110,40 @@ type executorImpl[SP ShardProcessor] struct {
 
 func (e *executorImpl[SP]) Start(ctx context.Context) {
 	e.logger.Info("starting shard distributor executor", zap.String(tag.Namespace, e.namespace))
-	e.processLoopWG.Add(2)
-	go func() {
-		defer e.processLoopWG.Done()
-		e.heartbeatloop(context.WithoutCancel(ctx))
-	}()
-	go func() {
-		defer e.processLoopWG.Done()
-		e.shardCleanUpLoop(context.WithoutCancel(ctx))
-	}()
+	// Use context.WithoutCancel to inherit values but not cancellation from fx lifecycle ctx
+	ctx, e.cancel = context.WithCancel(context.WithoutCancel(ctx))
+	e.processLoopWG.Go(func() { e.heartbeatloop(ctx) })
 }
 
 func (e *executorImpl[SP]) Stop() {
 	e.logger.Info("stopping shard distributor executor", zap.String(tag.Namespace, e.namespace))
-	close(e.stopC)
+	if e.cancel != nil {
+		e.cancel()
+	}
 	e.processLoopWG.Wait()
 }
 
 func (e *executorImpl[SP]) GetShardProcess(ctx context.Context, shardID string) (SP, error) {
-	e.processorsToLastUse.Store(shardID, e.timeSource.Now())
+	if shardProcess, ok := e.managedProcessors.Load(shardID); ok {
+		return shardProcess.processor, nil
+	}
+
+	var zero SP
+	if !e.enabled() {
+		// Executor is not enabled (e.g. not yet onboarded): treat as not
+		// owned so callers fall back to their local ownership logic.
+		return zero, fmt.Errorf("%w for shard ID: %s", ErrShardProcessNotFound, shardID)
+	}
+
+	// Do a heartbeat and check again
+	if err := e.heartbeatAndUpdateAssignment(ctx, shardID); err != nil {
+		return zero, fmt.Errorf("heartbeat and assign shards: %w", err)
+	}
 
 	shardProcess, ok := e.managedProcessors.Load(shardID)
 	if !ok {
-		if !e.enabled() {
-			// Executor is not enabled (e.g. not yet onboarded): treat as not
-			// owned so callers fall back to their local ownership logic.
-			var zero SP
-			return zero, fmt.Errorf("%w for shard ID: %s", ErrShardProcessNotFound, shardID)
-		}
-
-		// Do a heartbeat and check again
-		err := e.heartbeatAndUpdateAssignment(ctx, shardID)
-		if err != nil {
-			var zero SP
-			return zero, fmt.Errorf("heartbeat and assign shards: %w", err)
-		}
-
-		// Check again if the shard process is found
-		shardProcess, ok = e.managedProcessors.Load(shardID)
-		if !ok {
-			var zero SP
-			return zero, fmt.Errorf("%w for shard ID: %s", ErrShardProcessNotFound, shardID)
-		}
+		return zero, fmt.Errorf("%w for shard ID: %s", ErrShardProcessNotFound, shardID)
 	}
-
 	return shardProcess.processor, nil
 }
 
@@ -176,11 +164,6 @@ func (e *executorImpl[SP]) heartbeatloop(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			e.logger.Info("shard distributor executor context done, stopping")
-			e.stopShardProcessors()
-			e.sendDrainingHeartbeat()
-			return
-		case <-e.stopC:
 			e.logger.Info("shard distributor executor stopped")
 			e.stopShardProcessors()
 			e.sendDrainingHeartbeat()
@@ -226,8 +209,6 @@ func (e *executorImpl[SP]) waitForUndrain(ctx context.Context) bool {
 	select {
 	case <-ctx.Done():
 		return false
-	case <-e.stopC:
-		return false
 	case <-undrainCh:
 		return true
 	}
@@ -238,9 +219,7 @@ func (e *executorImpl[SP]) heartbeatAndUpdateAssignment(ctx context.Context, sha
 	if err != nil {
 		return err
 	}
-	if assignments != nil {
-		e.updateShardAssignmentMetered(ctx, assignments)
-	}
+	e.updateShardAssignmentMetered(ctx, assignments)
 	return nil
 }
 
@@ -338,9 +317,6 @@ func (e *executorImpl[SP]) addManagerProcessor(ctx context.Context, shardID stri
 	}
 	managedProcessor := newManagedProcessor(processor, processorStateStarting)
 	e.managedProcessors.Store(shardID, managedProcessor)
-	// Seed the last-use time so that the cleanup loop can evict shards that are
-	// assigned but never accessed via GetShardProcess within the TTL window.
-	e.processorsToLastUse.Store(shardID, e.timeSource.Now())
 
 	done := make(chan struct{})
 	go func() {
@@ -397,46 +373,6 @@ func (e *executorImpl[SP]) stopManagerProcessor(shardID string) <-chan struct{} 
 		}
 	}()
 	return done
-}
-
-func (e *executorImpl[SP]) shardCleanUpLoop(ctx context.Context) {
-	// We don't run the loop for invalid durations
-	if e.ttlShard <= 0 {
-		e.logger.Info("cleanUpLoop not configured", zap.Any(tag.TTLShard, e.ttlShard))
-		return
-	}
-	e.logger.Info("cleanUpLoop configured", zap.Any(tag.TTLShard, e.ttlShard))
-	shardCleanUpTimer := e.timeSource.NewTimer(backoff.JitDuration(e.ttlShard, heartbeatJitterCoeff))
-	defer shardCleanUpTimer.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			e.logger.Info("stopping cleanUpLoop: context done")
-			return
-		case <-e.stopC:
-			e.logger.Info("stopping cleanUpLoop: stop signal")
-			return
-		case <-shardCleanUpTimer.Chan():
-			e.logger.Info("running cleanUpLoop")
-			e.processorsToLastUse.Range(func(shardID string, lastUse time.Time) bool {
-				if lastUse.Add(e.ttlShard).Before(e.timeSource.Now()) && e.enabled() {
-					mp, ok := e.managedProcessors.Load(shardID)
-					if ok {
-						e.logger.Info("shard cleanup: marking shard as done (idle past TTL)",
-							zap.String(tag.ShardKey, shardID),
-							zap.Any(tag.IdleDuration, e.timeSource.Since(lastUse).String()),
-						)
-						mp.processor.SetShardStatus(types.ShardStatusDONE)
-						e.metrics.Counter(metricsconstants.ShardDistributorExecutorShardsCleanedUpDone).Inc(1)
-					}
-					e.processorsToLastUse.Delete(shardID)
-				}
-				return true
-			})
-			shardCleanUpTimer.Reset(backoff.JitDuration(e.ttlShard, heartbeatJitterCoeff))
-		}
-	}
 }
 
 func (e *executorImpl[SP]) GetNamespace() string {

@@ -15,7 +15,6 @@ type (
 	Config struct {
 		LoadBalancingMode             dynamicproperties.StringPropertyFnWithNamespaceFilters
 		MaxEtcdTxnOps                 dynamicproperties.IntPropertyFn
-		FixedShardNum                 dynamicproperties.IntPropertyFnWithNamespaceFilters
 		WriteExecutorValuesAsProtobuf dynamicproperties.BoolPropertyFn
 
 		LoadBalancingNaive  LoadBalancingNaiveConfig
@@ -56,8 +55,8 @@ type (
 
 	Namespace struct {
 		Name string `yaml:"name"`
-		Type string `yaml:"type"` // Type is the namespace type. Currently, the only supported type is "fixed".
-		// ShardNum is the number of shards in the namespace.
+		Type string `yaml:"type"` // Type is the namespace type. "fixed" or "range".
+		// ShardNum is the number of shards in a fixed namespace, and unset in a range namespace.
 		ShardNum int64 `yaml:"shardNum"`
 	}
 
@@ -91,14 +90,16 @@ type (
 	}
 )
 
-const NamespaceTypeFixed = "fixed"
+const (
+	NamespaceTypeFixed = "fixed"
+	NamespaceTypeRange = "range"
+)
 
 // NewConfig returns a new instance of Config
 func NewConfig(dc *dynamicconfig.Collection) *Config {
 	return &Config{
 		LoadBalancingMode:             dc.GetStringPropertyFilteredByNamespace(dynamicproperties.ShardDistributorLoadBalancingMode),
 		MaxEtcdTxnOps:                 dc.GetIntProperty(dynamicproperties.ShardDistributorMaxEtcdTxnOps),
-		FixedShardNum:                 dc.GetIntPropertyFilteredByNamespace(dynamicproperties.ShardDistributorFixedShardNum),
 		WriteExecutorValuesAsProtobuf: dc.GetBoolProperty(dynamicproperties.ShardDistributorWriteExecutorValuesAsProtobuf),
 
 		LoadBalancingNaive: LoadBalancingNaiveConfig{
@@ -137,16 +138,6 @@ func (c *Config) GetLoadBalancingMode(namespace string) types.LoadBalancingMode 
 	}
 
 	return mode
-}
-
-// EffectiveNamespace returns the configuration ns runs with. A positive fixedShardNum
-// overrides its shard count, otherwise ns is returned unchanged.
-func EffectiveNamespace(ns Namespace, fixedShardNum int) Namespace {
-	if fixedShardNum <= 0 {
-		return ns
-	}
-	ns.ShardNum = int64(fixedShardNum)
-	return ns
 }
 
 var _ yaml.Unmarshaler = (*YamlNode)(nil)
